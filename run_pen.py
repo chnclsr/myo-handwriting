@@ -3,11 +3,55 @@
 import argparse
 import json
 import os
+import re
 import time
 import imageio
 import mujoco
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
+
+_TR_SLUG_MAP = str.maketrans("çÇğĞıİöÖşŞüÜ²³−", "cCgGiIoOsSuU23-")
+
+
+def _slugify_task(text: str, max_len: int = 44) -> str:
+    """Convert an arbitrary Turkish/English task description into a safe filename slug."""
+    s = (text or "").translate(_TR_SLUG_MAP).lower()
+    s = re.sub(r"\^(\d+)", r"\1", s)
+    s = s.replace("=", "_eq_").replace("+", "_plus_")
+    s = re.sub(r"[^a-z0-9]+", "_", s)
+    s = re.sub(r"_+", "_", s).strip("_")
+    if len(s) > max_len:
+        s = s[:max_len].rstrip("_")
+    return s or "task"
+
+
+def _auto_video_filename(
+    *,
+    problem: str | None = None,
+    ask: str | None = None,
+    ask_task_type: str | None = None,
+    write_text: str | None = None,
+    draw_preset: str | None = None,
+    draw_title: str | None = None,
+    showcase: bool = False,
+) -> str:
+    """Build a descriptive .mp4 filename from the active task mode and prompt/title."""
+    if ask is not None:
+        prefix = f"ask_{ask_task_type}" if ask_task_type else "ask"
+        slug = _slugify_task(ask)
+    elif showcase:
+        prefix = "showcase"
+        slug = _slugify_task(problem or "demo")
+    elif write_text is not None:
+        prefix = "write"
+        slug = _slugify_task(write_text)
+    elif draw_preset is not None or draw_title is not None:
+        prefix = "draw"
+        slug = _slugify_task(draw_preset or draw_title or "sketch")
+    else:
+        prefix = "problem"
+        slug = _slugify_task(problem or "x2_5x_6_0")
+    return f"{prefix}_{slug}.mp4"
 
 
 def _world_to_pixel(
@@ -199,7 +243,7 @@ def run_pen_simulation(
     render_video: bool = True,
     seed: int = 42,
     out_dir: str | None = None,
-    out_video: str = "handwriting_sim.mp4",
+    out_video: str | None = None,
     style_mode: str = "auto",
     style_temp: float = 0.25,
     llm_url: str | None = None,
@@ -247,10 +291,14 @@ def run_pen_simulation(
     # Compose mode-specific trajectory & header
     resolved_paper_style = _resolve_paper_style(paper_style, showcase, write_text, draw_preset, draw_json)
     show_graph_label = False
+    ask_task_type: str | None = None
+    resolved_draw_title: str | None = None
+    resolved_prob_str: str | None = None
 
     if ask is not None:
         brain = PenBrain(mode=brain_mode, llm_url=llm_url, llm_model=llm_model, llm_key=llm_key)
         page_plan = brain.plan(ask, include_diagram=include_diagram)
+        ask_task_type = page_plan.task_type
         print(f"Brain: {page_plan.brain_source} | Task: {page_plan.task_type}")
         for vnote in page_plan.verification_notes:
             print(f"Brain note: {vnote}")
@@ -315,6 +363,7 @@ def run_pen_simulation(
         mode_desc = f"Ask ({page_plan.task_type} via {page_plan.brain_source})"
     elif showcase:
         showcase_prob = "int_0^2 x^2 dx" if (not problem or problem == "x^2 - 5x + 6 = 0") else problem
+        resolved_prob_str = showcase_prob
         if (llm_url and llm_model) or brain_mode in ("llm", "vibe"):
             b_mode = brain_mode if brain_mode in ("llm", "vibe") else "llm"
             brain = PenBrain(mode=b_mode, llm_url=llm_url, llm_model=llm_model, llm_key=llm_key)
@@ -361,11 +410,13 @@ def run_pen_simulation(
         else:
             assert draw_preset is not None
             title, strokes = compose_drawing_preset(draw_preset, draw_box, provider, rng)
+        resolved_draw_title = title
         traj = composer.compose_drawing(strokes, start_hover_z=0.004, section_pause_s=0.12)
         header_text = f"Sketch:  {title}"
         mode_desc = f"Drawing ({title})"
     else:
         prob_str = problem if (problem and problem.strip()) else "x^2 - 5x + 6 = 0"
+        resolved_prob_str = prob_str
         if (llm_url and llm_model) or brain_mode in ("llm", "vibe"):
             b_mode = brain_mode if brain_mode in ("llm", "vibe") else "llm"
             brain = PenBrain(mode=b_mode, llm_url=llm_url, llm_model=llm_model, llm_key=llm_key)
@@ -455,7 +506,19 @@ def run_pen_simulation(
 
     renderer = mujoco.Renderer(model, height=720, width=1280) if render_video else None
     writer = None
-    video_path = os.path.join(out_dir, out_video)
+    if out_video is None or not str(out_video).strip() or str(out_video).strip().lower() == "auto":
+        resolved_out_video = _auto_video_filename(
+            problem=resolved_prob_str or problem,
+            ask=ask,
+            ask_task_type=ask_task_type,
+            write_text=write_text,
+            draw_preset=draw_preset,
+            draw_title=resolved_draw_title,
+            showcase=showcase,
+        )
+    else:
+        resolved_out_video = str(out_video).strip()
+    video_path = resolved_out_video if os.path.isabs(resolved_out_video) else os.path.join(out_dir, resolved_out_video)
     if render_video:
         video_parent = os.path.dirname(os.path.abspath(video_path))
         if video_parent:
@@ -637,7 +700,12 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--no-video", action="store_true", help="Skip 3D video rendering for fast physics verification.")
     parser.add_argument("--seed", type=int, default=42, help="Random seed for handwriting & posture variation.")
     parser.add_argument("--out-dir", type=str, default=None, help="Output directory for video and PNG artifacts.")
-    parser.add_argument("--out-video", type=str, default="handwriting_sim.mp4", help="Output video filename or path.")
+    parser.add_argument(
+        "--out-video",
+        type=str,
+        default=None,
+        help="Output video filename or path (default: auto-named from task).",
+    )
     parser.add_argument("--style", choices=["auto", "neural", "procedural"], default="auto", help="Allograph provider style.")
     parser.add_argument("--style-temp", type=float, default=0.25, help="Per-glyph neural style variation std.")
     parser.add_argument("--llm-url", type=str, default=None, help="OpenAI-compatible LLM chat completions URL.")

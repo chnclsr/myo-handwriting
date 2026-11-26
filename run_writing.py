@@ -433,7 +433,12 @@ def main() -> None:
     parser.add_argument("--no-video", action="store_true", help="Skip 3D video rendering for fast physics verification.")
     parser.add_argument("--seed", type=int, default=42, help="Random seed for handwriting style variation.")
     parser.add_argument("--out-dir", type=str, default=None, help="Output directory for artifacts.")
-    parser.add_argument("--out-video", type=str, default="handwriting_sim.mp4", help="Output video filename or path (pen mode).")
+    parser.add_argument(
+        "--out-video",
+        type=str,
+        default=None,
+        help="Output video filename or path (pen mode; default: auto-named from task).",
+    )
     parser.add_argument("--style", choices=["auto", "neural", "procedural"], default="auto", help="Allograph provider style.")
     parser.add_argument("--style-temp", type=float, default=0.25, help="Per-glyph neural style variation std.")
     parser.add_argument("--llm-url", type=str, default=None, help="OpenAI-compatible LLM chat completions URL.")
