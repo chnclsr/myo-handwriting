@@ -9,27 +9,9 @@ import imageio
 from PIL import Image, ImageDraw, ImageFont
 
 from allograph_engine import HumanStyleAllographProvider, TimedTrajectory
-from controller import (
-    TripodImpedanceController,
-    _enforce_joint_equalities,
-    build_joint_metric_weights,
-    compute_coupled_jacobian_map,
-    find_writing_posture,
-    get_independent_arm_joints,
-)
 from math_composer import PageComposer
-from muscle_visualizer import MuscleActivationEstimator, update_tendon_colors
 from neural_allograph import NeuralAllographProvider
 from problem_solver import solve_math_problem, solve_with_llm
-from scene_builder import (
-    NIB_RADIUS,
-    PAPER_DEFAULT_HALF,
-    PAPER_DEFAULT_POS,
-    PEN_GRIP_LOCAL,
-    build_handwriting_xml,
-    pen_writing_quat,
-    prepare_model,
-)
 
 
 def _world_to_pixel(
@@ -86,8 +68,16 @@ def _preflight_reachability_check(
     stride: int = 35,
 ) -> tuple[float, list[str]]:
     """Verify full-trajectory kinematic reachability via coupled-Jacobian IK before simulation."""
+    from controller import (
+        _enforce_joint_equalities,
+        build_joint_metric_weights,
+        compute_coupled_jacobian_map,
+        get_independent_arm_joints,
+    )
+    from scene_builder import NIB_RADIUS, PEN_GRIP_LOCAL
+
     act_jnts, arm_v_idx, arm_q_idx = get_independent_arm_joints(model)
-    W_inv = build_joint_metric_weights(model, act_jnts)
+    W_inv = np.ones(len(act_jnts), dtype=float)
     j_lo = np.array([model.jnt_range[ji, 0] for ji in act_jnts], dtype=float)
     j_hi = np.array([model.jnt_range[ji, 1] for ji in act_jnts], dtype=float)
 
@@ -161,6 +151,17 @@ def run_simulation(
     camera: str = "top_cam",
 ) -> dict[str, float]:
     """Execute the full cognitive -> 2D math AST -> MuJoCo physics handwriting run."""
+    from controller import TripodImpedanceController, find_writing_posture
+    from muscle_visualizer import MuscleActivationEstimator, update_tendon_colors
+    from scene_builder import (
+        NIB_RADIUS,
+        PAPER_DEFAULT_HALF,
+        PAPER_DEFAULT_POS,
+        build_handwriting_xml,
+        pen_writing_quat,
+        prepare_model,
+    )
+
     proj_dir = os.path.dirname(os.path.abspath(__file__))
     if out_dir is None:
         out_dir = proj_dir
@@ -417,21 +418,68 @@ def run_simulation(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Run MyoSuite physical handwriting problem-solving simulation.")
-    parser.add_argument("--problem", type=str, default="x^2 - 5x + 6 = 0", help="Math equation/system/derivative to solve.")
+    parser = argparse.ArgumentParser(description="Run physical MuJoCo handwriting, writing, and sketching simulation.")
+    parser.add_argument("--mode", choices=["pen", "arm"], default="pen", help="Simulation mode: arm-free pen (default) or legacy MyoArm.")
+    parser.add_argument("--problem", type=str, default="x^2 - 5x + 6 = 0", help="Math equation, integral, geometry, or plot prompt.")
+    parser.add_argument("--write", type=str, default=None, help="Free-form English/Turkish prose text to write (pen mode).")
+    parser.add_argument("--draw", type=str, default=None, help="Freehand drawing preset name (pen mode).")
+    parser.add_argument("--draw-json", type=str, default=None, help="Custom drawing JSON path or inline JSON string (pen mode).")
+    parser.add_argument("--showcase", action="store_true", help="Run full mixed-page showcase (pen mode).")
+    parser.add_argument("--list-drawings", action="store_true", help="List available drawing presets and exit.")
     parser.add_argument("--no-diagram", action="store_true", help="Disable right-column vector diagram.")
     parser.add_argument("--no-video", action="store_true", help="Skip 3D video rendering for fast physics verification.")
     parser.add_argument("--seed", type=int, default=42, help="Random seed for handwriting style variation.")
     parser.add_argument("--out-dir", type=str, default=None, help="Output directory for artifacts.")
+    parser.add_argument("--out-video", type=str, default="handwriting_sim.mp4", help="Output video filename or path (pen mode).")
     parser.add_argument("--style", choices=["auto", "neural", "procedural"], default="auto", help="Allograph provider style.")
     parser.add_argument("--style-temp", type=float, default=0.25, help="Per-glyph neural style variation std.")
     parser.add_argument("--llm-url", type=str, default=None, help="OpenAI-compatible LLM chat completions URL.")
     parser.add_argument("--llm-model", type=str, default=None, help="LLM model name for --llm-url.")
     parser.add_argument("--llm-key", type=str, default=None, help="Optional API key for --llm-url.")
-    parser.add_argument("--no-muscles", action="store_true", help="Disable live QP muscle activation coloring.")
-    parser.add_argument("--camera", type=str, default="top_cam", help="MuJoCo camera name for 3D video rendering.")
+    parser.add_argument("--no-muscles", action="store_true", help="Disable live QP muscle activation coloring (arm mode).")
+    parser.add_argument("--camera", type=str, default=None, help="MuJoCo camera name (defaults: reader_cam for pen, top_cam for arm).")
+    parser.add_argument(
+        "--paper-style",
+        choices=["auto", "exam", "ruled", "sketch", "blank"],
+        default="auto",
+        help="Printed paper stationary layout (pen mode).",
+    )
     args = parser.parse_args()
 
+    if args.list_drawings:
+        from drawing_engine import list_drawing_presets
+
+        print("Available drawing presets:")
+        for name in list_drawing_presets():
+            print(f"  - {name}")
+        return
+
+    if args.mode == "pen":
+        from run_pen import run_pen_simulation
+
+        cam = args.camera if args.camera is not None else "reader_cam"
+        run_pen_simulation(
+            problem=args.problem,
+            write_text=args.write,
+            draw_preset=args.draw,
+            draw_json=args.draw_json,
+            showcase=args.showcase,
+            include_diagram=not args.no_diagram,
+            render_video=not args.no_video,
+            seed=args.seed,
+            out_dir=args.out_dir,
+            out_video=args.out_video,
+            style_mode=args.style,
+            style_temp=args.style_temp,
+            llm_url=args.llm_url,
+            llm_model=args.llm_model,
+            llm_key=args.llm_key,
+            camera=cam,
+            paper_style=args.paper_style,
+        )
+        return
+
+    cam = args.camera if args.camera is not None else "top_cam"
     run_simulation(
         problem=args.problem,
         include_diagram=not args.no_diagram,
@@ -444,7 +492,7 @@ def main() -> None:
         llm_model=args.llm_model,
         llm_key=args.llm_key,
         show_muscles=not args.no_muscles,
-        camera=args.camera,
+        camera=cam,
     )
 
 

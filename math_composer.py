@@ -537,6 +537,77 @@ class DiagramSpec:
     segments: list[tuple[tuple[float, float], tuple[float, float]]] = field(default_factory=list)
     x_label: str = "x"
     y_label: str = "y"
+    shaded_regions: list[tuple[np.ndarray, float]] = field(default_factory=list)  # (polygon_xy [K, 2], hatch_angle_deg)
+    circles: list[tuple[float, float, float]] = field(default_factory=list)  # (cx, cy, radius) in data coords
+    right_angles: list[tuple[tuple[float, float], tuple[float, float], tuple[float, float]]] = field(default_factory=list)  # (arm1_xy, vertex_xy, arm2_xy)
+    annotations: list[tuple[float, float, str]] = field(default_factory=list)  # (x, y, text_or_latex) in data coords
+    show_axes: bool = True
+
+
+def _compile_text_ast(text: str) -> MathNode:
+    """Build a direct SymbolNode/SpaceNode AST preserving all whitespace without LaTeX parsing."""
+    items: list[MathNode] = []
+    for ch in text:
+        if ch == " ":
+            items.append(SpaceNode(0.40))
+        elif ch == "\t":
+            items.append(SpaceNode(1.20))
+        else:
+            items.append(SymbolNode(ch))
+    if not items:
+        return SeqNode([])
+    if len(items) == 1:
+        return items[0]
+    return SeqNode(items)
+
+
+def _emit_label_clamped(
+    text: str,
+    pos_xy: np.ndarray,
+    scale_m: float,
+    provider: AllographProvider,
+    rng: np.random.Generator,
+    clamp_box: tuple[float, float, float, float] | None,
+    out_strokes: list[WorldStroke],
+    center_xy: bool = False,
+) -> None:
+    """Compile and emit a small label (LaTeX or plain text), optionally clamped inside clamp_box."""
+    if not text:
+        return
+    if any(tok in text for tok in ("\\", "^", "_", "{", "}", "->", "=>")):
+        ast = parse_latex_math(text)
+    else:
+        ast = _compile_text_ast(text)
+    cache: dict[int, tuple[BoxMetrics, object]] = {}
+    bm = _measure_and_compile(ast, provider, rng, cache)
+
+    eff_scale = max(float(scale_m), 1e-4)
+    if clamp_box is not None:
+        bx0, by0, bx1, by1 = clamp_box
+        avail_w = max(bx1 - bx0 - 0.002, 1e-4)
+        avail_h = max(by1 - by0 - 0.002, 1e-4)
+        if bm.width * eff_scale > avail_w and bm.width > 1e-6:
+            eff_scale = min(eff_scale, avail_w / bm.width)
+        tot_h = (bm.ascent + bm.descent) * eff_scale
+        if tot_h > avail_h and (bm.ascent + bm.descent) > 1e-6:
+            eff_scale = min(eff_scale, avail_h / (bm.ascent + bm.descent))
+
+    w_m = bm.width * eff_scale
+    asc_m = bm.ascent * eff_scale
+    desc_m = bm.descent * eff_scale
+
+    lx = float(pos_xy[0]) - (0.5 * w_m if center_xy else 0.0)
+    ly = float(pos_xy[1]) - (0.5 * (asc_m - desc_m) if center_xy else 0.0)
+
+    if clamp_box is not None:
+        bx0, by0, bx1, by1 = clamp_box
+        pad = 0.001
+        lx = float(np.clip(lx, bx0 + pad, max(bx0 + pad, bx1 - pad - w_m)))
+        y_lo = by0 + pad + desc_m
+        y_hi = max(y_lo, by1 - pad - asc_m)
+        ly = float(np.clip(ly, y_lo, y_hi))
+
+    _emit_strokes(ast, lx, ly, eff_scale, cache, rng, out_strokes)
 
 
 def compose_diagram(
@@ -546,9 +617,13 @@ def compose_diagram(
     rng: np.random.Generator,
 ) -> list[WorldStroke]:
     """Convert a DiagramSpec into natural hand-sketched WorldStrokes inside box_xy."""
+    from drawing_engine import sketch_circle, sketch_hatching
+
     x0, y0, x1, y1 = box_xy
     dx_min, dx_max = spec.x_range
     dy_min, dy_max = spec.y_range
+    sx = (x1 - x0) / max(dx_max - dx_min, 1e-6)
+    sy = (y1 - y0) / max(dy_max - dy_min, 1e-6)
 
     def to_world(pt: np.ndarray) -> np.ndarray:
         u = (pt[..., 0] - dx_min) / max(dx_max - dx_min, 1e-6)
@@ -558,31 +633,37 @@ def compose_diagram(
         return np.stack([wx, wy], axis=-1)
 
     strokes: list[WorldStroke] = []
+    lbl_scale = min(0.0052, max(0.0038, 0.085 * min(x1 - x0, y1 - y0)))
 
-    # Coordinate axes (drawn if 0 lies inside or near ranges)
-    ax_y = float(np.clip(0.0, dy_min, dy_max))
-    ax_x = float(np.clip(0.0, dx_min, dx_max))
+    if spec.show_axes:
+        # Coordinate axes (drawn if 0 lies inside or near ranges)
+        ax_y = float(np.clip(0.0, dy_min, dy_max))
+        ax_x = float(np.clip(0.0, dx_min, dx_max))
 
-    # X axis + arrowhead
-    p_xl = to_world(np.array([dx_min, ax_y]))
-    p_xr = to_world(np.array([dx_max, ax_y]))
-    strokes.append(WorldStroke(eval_catmull_rom(np.array([p_xl, p_xr]), samples_per_seg=12), speed_scale=1.15))
-    strokes.append(WorldStroke(np.array([p_xr + [-0.0025, 0.0018], p_xr, p_xr + [-0.0025, -0.0018]]), speed_scale=0.9))
+        # X axis + arrowhead
+        p_xl = to_world(np.array([dx_min, ax_y]))
+        p_xr = to_world(np.array([dx_max, ax_y]))
+        strokes.append(WorldStroke(eval_catmull_rom(np.array([p_xl, p_xr]), samples_per_seg=12), speed_scale=1.15))
+        strokes.append(WorldStroke(np.array([p_xr + [-0.0025, 0.0018], p_xr, p_xr + [-0.0025, -0.0018]]), speed_scale=0.9))
 
-    # Y axis + arrowhead
-    p_yb = to_world(np.array([ax_x, dy_min]))
-    p_yt = to_world(np.array([ax_x, dy_max]))
-    strokes.append(WorldStroke(eval_catmull_rom(np.array([p_yb, p_yt]), samples_per_seg=12), speed_scale=1.15))
-    strokes.append(WorldStroke(np.array([p_yt + [-0.0018, -0.0025], p_yt, p_yt + [0.0018, -0.0025]]), speed_scale=0.9))
+        # Y axis + arrowhead
+        p_yb = to_world(np.array([ax_x, dy_min]))
+        p_yt = to_world(np.array([ax_x, dy_max]))
+        strokes.append(WorldStroke(eval_catmull_rom(np.array([p_yb, p_yt]), samples_per_seg=12), speed_scale=1.15))
+        strokes.append(WorldStroke(np.array([p_yt + [-0.0018, -0.0025], p_yt, p_yt + [0.0018, -0.0025]]), speed_scale=0.9))
 
-    # Axis labels (offset cleanly clear of arrowheads)
-    lbl_scale = 0.0052
-    for lbl, pos in ((spec.x_label, p_xr + [-0.0035, -0.0072]), (spec.y_label, p_yt + [0.0045, -0.0035])):
-        if lbl:
-            ast = parse_latex_math(lbl)
-            c_map: dict[int, tuple[BoxMetrics, object]] = {}
-            _measure_and_compile(ast, provider, rng, c_map)
-            _emit_strokes(ast, float(pos[0]), float(pos[1]), lbl_scale, c_map, rng, strokes)
+        # Axis labels (offset cleanly clear of arrowheads, clamped inside box_xy)
+        for lbl, pos in ((spec.x_label, p_xr + [-0.0035, -0.0072]), (spec.y_label, p_yt + [0.0045, -0.0035])):
+            if lbl:
+                _emit_label_clamped(lbl, pos, lbl_scale, provider, rng, box_xy, strokes, center_xy=False)
+
+    # Shaded polygonal regions via clipped parallel hand-drawn hatch lines
+    hatch_spacing = float(np.clip(0.055 * min(x1 - x0, y1 - y0), 0.0030, 0.0048))
+    for poly_xy, hatch_angle_deg in spec.shaded_regions:
+        poly_arr = np.asarray(poly_xy, dtype=float)
+        if poly_arr.ndim == 2 and len(poly_arr) >= 3:
+            w_poly = to_world(poly_arr[:, :2])
+            strokes.extend(sketch_hatching(w_poly, angle_deg=float(hatch_angle_deg), spacing=hatch_spacing, rng=rng))
 
     # Arbitrary line segments (e.g. geometry triangles)
     for seg_a, seg_b in spec.segments:
@@ -595,19 +676,43 @@ def compose_diagram(
         w_curve = to_world(np.asarray(curve_pts, dtype=float))
         strokes.append(WorldStroke(w_curve, speed_scale=0.95, pressure_scale=1.05))
 
+    # Hand-sketched circles
+    for cx, cy, radius in spec.circles:
+        w_center = to_world(np.array([cx, cy], dtype=float))
+        strokes.append(sketch_circle(w_center, (abs(float(radius)) * sx, abs(float(radius)) * sy), rng))
+
+    # Orthogonal right-angle corner marks
+    for arm1_xy, vertex_xy, arm2_xy in spec.right_angles:
+        w1 = to_world(np.asarray(arm1_xy, dtype=float))
+        wv = to_world(np.asarray(vertex_xy, dtype=float))
+        w2 = to_world(np.asarray(arm2_xy, dtype=float))
+        d1, d2 = w1 - wv, w2 - wv
+        l1, l2 = float(np.linalg.norm(d1)), float(np.linalg.norm(d2))
+        if l1 > 1e-6 and l2 > 1e-6:
+            u1, u2 = d1 / l1, d2 / l2
+            arm_len = min(0.0052, 0.70 * min(l1, l2))
+            pa = wv + arm_len * u1
+            pc = wv + arm_len * u1 + arm_len * u2
+            pb = wv + arm_len * u2
+            corner = eval_catmull_rom(np.array([pa, pc, pb], dtype=float), cusps=(1,), samples_per_seg=8)
+            strokes.append(WorldStroke(corner, speed_scale=0.90, pressure_scale=0.95))
+
     # Marked dots (roots / vertices) + small hand-written labels
+    dot_clamp = (x0 - 0.003, y0 - 0.007, x1 + 0.003, y1 + 0.003)
     for px, py, lbl in spec.dots:
         wp = to_world(np.array([px, py]))
-        # Small tick & dot
         ang = np.linspace(0.0, 2.0 * np.pi, 14)
         r = 0.0011
         dot_pts = np.column_stack([wp[0] + r * np.cos(ang), wp[1] + r * np.sin(ang)])
         strokes.append(WorldStroke(dot_pts, speed_scale=0.75, pressure_scale=1.1))
         if lbl:
-            ast = parse_latex_math(lbl)
-            c_map = {}
-            _measure_and_compile(ast, provider, rng, c_map)
-            _emit_strokes(ast, float(wp[0] - 0.0015), float(wp[1] - 0.0065), lbl_scale, c_map, rng, strokes)
+            _emit_label_clamped(lbl, wp + np.array([-0.0015, -0.0065]), lbl_scale, provider, rng, dot_clamp, strokes, center_xy=False)
+
+    # Handwritten annotations clamped cleanly inside box_xy
+    for ax, ay, text in spec.annotations:
+        if text:
+            wp = to_world(np.array([ax, ay], dtype=float))
+            _emit_label_clamped(text, wp, lbl_scale * 0.95, provider, rng, box_xy, strokes, center_xy=True)
 
     return strokes
 
@@ -616,8 +721,78 @@ def compose_diagram(
 # 4. Spatial Page Manager
 # ---------------------------------------------------------------------------
 
+def _apply_line_slant(strokes: list[WorldStroke], origin_x: float, origin_y: float, slant_rad: float) -> None:
+    """Rotate strokes in-place by a gentle human baseline slant around (origin_x, origin_y)."""
+    c_sl, s_sl = float(np.cos(slant_rad)), float(np.sin(slant_rad))
+    origin = np.array([origin_x, origin_y], dtype=float)
+    for ws in strokes:
+        rel = ws.points_xy - origin
+        rot = np.column_stack([rel[:, 0] * c_sl - rel[:, 1] * s_sl, rel[:, 0] * s_sl + rel[:, 1] * c_sl])
+        ws.points_xy = rot + origin
+
+
+def _fit_strokes_to_box(
+    strokes: list[WorldStroke],
+    box_xy: tuple[float, float, float, float],
+    pad_frac: float = 0.04,
+) -> list[WorldStroke]:
+    """Return copies of strokes uniformly scaled and centered inside box_xy."""
+    non_empty = [ws for ws in strokes if len(ws.points_xy) > 0]
+    if not non_empty:
+        return []
+    all_pts = np.vstack([ws.points_xy[:, :2] for ws in non_empty])
+    sx0, sy0 = np.min(all_pts, axis=0)
+    sx1, sy1 = np.max(all_pts, axis=0)
+
+    bx0, by0, bx1, by1 = [float(v) for v in box_xy]
+    bw, bh = max(bx1 - bx0, 1e-4), max(by1 - by0, 1e-4)
+    uw, uh = max(bw * (1.0 - 2.0 * pad_frac), 1e-4), max(bh * (1.0 - 2.0 * pad_frac), 1e-4)
+    dw, dh = float(sx1 - sx0), float(sy1 - sy0)
+
+    if dw < 1e-6 and dh < 1e-6:
+        scale = 1.0
+    elif dw < 1e-6:
+        scale = uh / dh
+    elif dh < 1e-6:
+        scale = uw / dw
+    else:
+        scale = min(uw / dw, uh / dh)
+
+    cx_src = 0.5 * float(sx0 + sx1)
+    cy_src = 0.5 * float(sy0 + sy1)
+    cx_dst = 0.5 * (bx0 + bx1)
+    cy_dst = 0.5 * (by0 + by1)
+
+    fitted: list[WorldStroke] = []
+    for ws in non_empty:
+        pts = (ws.points_xy[:, :2] - np.array([cx_src, cy_src])) * scale + np.array([cx_dst, cy_dst])
+        fitted.append(WorldStroke(pts, speed_scale=ws.speed_scale, pressure_scale=ws.pressure_scale))
+    return fitted
+
+
+def _tokenize_paragraph(paragraph: str) -> list[tuple[str, str]]:
+    """Split a paragraph into alternating ('space', raw) and ('word', raw) tokens."""
+    tokens: list[tuple[str, str]] = []
+    i = 0
+    n = len(paragraph)
+    while i < n:
+        if paragraph[i] in (" ", "\t"):
+            j = i
+            while j < n and paragraph[j] in (" ", "\t"):
+                j += 1
+            tokens.append(("space", paragraph[i:j]))
+            i = j
+        else:
+            j = i
+            while j < n and paragraph[j] not in (" ", "\t"):
+                j += 1
+            tokens.append(("word", paragraph[i:j]))
+            i = j
+    return tokens
+
+
 class PageComposer:
-    """Composes 2D math derivations and vector diagrams onto a landscape A4 sheet."""
+    """Composes 2D math derivations, prose writing, drawings, and mixed pages onto a landscape A4 sheet."""
 
     def __init__(
         self,
@@ -631,79 +806,29 @@ class PageComposer:
         self.provider = provider or HumanStyleAllographProvider()
         self.rng = np.random.default_rng(seed)
 
-    def compose(
+    def compose_strokes(
         self,
-        latex_lines: list[str],
-        diagram: DiagramSpec | None = None,
-        char_h: float = 0.010,
+        all_strokes: list[tuple[WorldStroke, float]],
         start_hover_z: float = 0.004,
-        thinking_pause_s: float = 0.24,
     ) -> TimedTrajectory:
-        """Compile math steps and optional right-column diagram into a 500 Hz 3D trajectory."""
+        """Assemble world XY strokes and thinking pauses into a 500 Hz continuous 3D trajectory."""
         px, py, pz = self.paper_pos
-        left_x = px - 0.095 if diagram is not None else px - 0.085  # ~0.005 m
-        top_y = py + 0.048  # -0.372 m (leaves top band [-0.345, -0.320] for printed question!)
-        max_left_col_w = 0.128 if diagram is not None else 0.185
+        valid_strokes = [(ws, pause_s) for ws, pause_s in all_strokes if len(ws.points_xy) > 0]
 
-        all_strokes: list[tuple[WorldStroke, float]] = []  # (stroke, pause_before_s)
-        cur_y = top_y
-
-        for line_idx, expr in enumerate(latex_lines):
-            ast = parse_latex_math(expr)
-            cache: dict[int, tuple[BoxMetrics, object]] = {}
-            bm = _measure_and_compile(ast, self.provider, self.rng, cache)
-
-            # Auto-shrink slightly if a wide fraction step exceeds left column budget
-            line_scale = char_h
-            if bm.width * line_scale > max_left_col_w:
-                line_scale = max(0.0068, max_left_col_w / max(bm.width, 1e-6))
-
-            if line_idx > 0:
-                # Advance downward enough to clear previous descent + current ascent
-                cur_y -= max(0.016, bm.ascent * line_scale + 0.007)
-
-            # Subtle organic human margin & baseline slant (~0.4 deg)
-            margin_jitter = float(self.rng.normal(0.0, 0.0008))
-            line_slant = float(self.rng.normal(-0.006, 0.003))  # rad
-            line_x = left_x + margin_jitter
-
-            line_strokes: list[WorldStroke] = []
-            _emit_strokes(ast, line_x, cur_y, line_scale, cache, self.rng, line_strokes)
-
-            # Apply gentle line-level baseline slant around (line_x, cur_y)
-            c_sl, s_sl = np.cos(line_slant), np.sin(line_slant)
-            for s_idx, ws in enumerate(line_strokes):
-                rel = ws.points_xy - np.array([line_x, cur_y])
-                rot = np.column_stack([rel[:, 0] * c_sl - rel[:, 1] * s_sl, rel[:, 0] * s_sl + rel[:, 1] * c_sl])
-                ws.points_xy = rot + np.array([line_x, cur_y])
-                pause = thinking_pause_s if (line_idx > 0 and s_idx == 0) else 0.0
-                all_strokes.append((ws, pause))
-
-            # Advance below line's descent
-            cur_y -= max(0.003, bm.descent * line_scale + 0.004)
-
-        if diagram is not None:
-            diag_box = (px + 0.044, py - 0.045, px + 0.105, py + 0.045)  # x: [0.144, 0.205], y: [-0.465, -0.375]
-            diag_strokes = compose_diagram(diagram, diag_box, self.provider, self.rng)
-            for d_idx, ws in enumerate(diag_strokes):
-                all_strokes.append((ws, thinking_pause_s if d_idx == 0 else 0.0))
-
-        # Assemble 500 Hz continuous 3D trajectory
-        pts_chunks: list[np.ndarray] = []
-        down_chunks: list[np.ndarray] = []
-        force_chunks: list[np.ndarray] = []
-        events: list[tuple[int, str]] = []
-
-        if not all_strokes:
+        if not valid_strokes:
             return TimedTrajectory(
                 targets=np.array([[px, py, pz + start_hover_z]]),
                 pen_down=np.array([False]),
                 forces=np.array([0.0]),
             )
 
-        first_xy = all_strokes[0][0].points_xy[0]
+        pts_chunks: list[np.ndarray] = []
+        down_chunks: list[np.ndarray] = []
+        force_chunks: list[np.ndarray] = []
+        events: list[tuple[int, str]] = []
+
+        first_xy = valid_strokes[0][0].points_xy[0]
         cur_pos = np.array([first_xy[0], first_xy[1], pz + start_hover_z], dtype=float)
-        # Brief initial settle hover directly above first stroke start
         n_start = int(round(0.10 / self.dt))
         pts_chunks.append(np.tile(cur_pos, (n_start, 1)))
         down_chunks.append(np.zeros(n_start, dtype=bool))
@@ -712,12 +837,11 @@ class PageComposer:
         base_speed = getattr(getattr(self.provider, "style", None), "base_speed_mps", 0.058)
         base_press = getattr(getattr(self.provider, "style", None), "base_pressure_n", 0.56)
 
-        for idx, (ws, pause_s) in enumerate(all_strokes):
+        for idx, (ws, pause_s) in enumerate(valid_strokes):
             xy0 = ws.points_xy[0]
             dest = np.array([xy0[0], xy0[1], pz], dtype=float)
 
             if pause_s > 0.0:
-                # Natural human thinking pause hovering softly over last stroke or mid-transition
                 n_pause = max(int(round(pause_s / self.dt)), 1)
                 hover_pt = np.array([cur_pos[0], cur_pos[1], pz + 0.0045], dtype=float)
                 tr_p, tr_d, tr_f = plan_air_travel(cur_pos, hover_pt, self.dt, pz, lift_z=0.005)
@@ -753,8 +877,15 @@ class PageComposer:
             force_chunks.append(f_stroke)
             cur_pos = np.array([xy_stroke[-1, 0], xy_stroke[-1, 1], pz], dtype=float)
 
-        # Final graceful pen lift
-        end_pt = cur_pos + np.array([0.015, -0.015, 0.012], dtype=float)
+        # Final graceful pen lift (keep X/Y safely within A4 sheet bounds)
+        end_xy = np.array(
+            [
+                float(np.clip(cur_pos[0] + 0.015, px - 0.142, px + 0.142)),
+                float(np.clip(cur_pos[1] - 0.015, py - 0.098, py + 0.098)),
+            ],
+            dtype=float,
+        )
+        end_pt = np.array([end_xy[0], end_xy[1], cur_pos[2] + 0.012], dtype=float)
         tr_pts, tr_down, tr_f = plan_air_travel(cur_pos, end_pt, self.dt, pz, lift_z=0.008)
         pts_chunks.append(tr_pts)
         down_chunks.append(tr_down)
@@ -766,3 +897,444 @@ class PageComposer:
             forces=np.concatenate(force_chunks),
             events=events,
         )
+
+    def _emit_latex_lines(
+        self,
+        latex_lines: list[str],
+        left_x: float,
+        top_y: float,
+        max_col_w: float,
+        char_h: float,
+        thinking_pause_s: float,
+        min_y: float | None = None,
+        initial_pause_s: float = 0.0,
+    ) -> list[tuple[WorldStroke, float]]:
+        """Compile and lay out 2D LaTeX lines vertically, optionally auto-fitting above min_y."""
+        compiled: list[tuple[MathNode, dict[int, tuple[BoxMetrics, object]], BoxMetrics, float]] = []
+        for expr in latex_lines:
+            ast = parse_latex_math(expr)
+            cache: dict[int, tuple[BoxMetrics, object]] = {}
+            bm = _measure_and_compile(ast, self.provider, self.rng, cache)
+            line_scale = char_h
+            if bm.width * line_scale > max_col_w:
+                line_scale = max(0.0055, max_col_w / max(bm.width, 1e-6))
+            compiled.append((ast, cache, bm, line_scale))
+
+        v_scale = 1.0
+        if min_y is not None and compiled:
+            # Measure vertical footprint and gently scale down only if needed to fit inside min_y
+            y_sim = top_y
+            for line_idx, (_, _, bm, ls) in enumerate(compiled):
+                if line_idx > 0:
+                    y_sim -= max(0.016, bm.ascent * ls + 0.007)
+                y_sim -= max(0.003, bm.descent * ls + 0.004)
+            used_h = top_y + compiled[0][2].ascent * compiled[0][3] - y_sim
+            avail_h = max(top_y + compiled[0][2].ascent * compiled[0][3] - min_y, 0.015)
+            if used_h > avail_h:
+                v_scale = max(0.55, avail_h / used_h)
+
+        all_strokes: list[tuple[WorldStroke, float]] = []
+        cur_y = top_y
+        for line_idx, (ast, cache, bm, raw_scale) in enumerate(compiled):
+            line_scale = raw_scale * v_scale
+            if line_idx > 0:
+                cur_y -= max(0.016 * v_scale, bm.ascent * line_scale + 0.007 * v_scale)
+
+            margin_jitter = float(self.rng.normal(0.0, 0.0008))
+            line_slant = float(self.rng.normal(-0.006, 0.003))
+            line_x = left_x + margin_jitter
+
+            line_strokes: list[WorldStroke] = []
+            _emit_strokes(ast, line_x, cur_y, line_scale, cache, self.rng, line_strokes)
+            _apply_line_slant(line_strokes, line_x, cur_y, line_slant)
+
+            for s_idx, ws in enumerate(line_strokes):
+                if s_idx == 0:
+                    pause = initial_pause_s if line_idx == 0 else thinking_pause_s
+                else:
+                    pause = 0.0
+                all_strokes.append((ws, pause))
+
+            cur_y -= max(0.003 * v_scale, bm.descent * line_scale + 0.004 * v_scale)
+
+        return all_strokes
+
+    def _layout_and_emit_text(
+        self,
+        text: str,
+        box_xy: tuple[float, float, float, float],
+        char_h: float,
+        line_spacing: float,
+        thinking_pause_s: float,
+        initial_pause_s: float = 0.0,
+    ) -> tuple[list[tuple[WorldStroke, float]], float, float]:
+        """Word-wrap plain English/Turkish prose cleanly inside box_xy using SymbolNode/SpaceNode ASTs."""
+        x0, y0, x1, y1 = [float(v) for v in box_xy]
+        pad_x = 0.002
+        max_w = max(x1 - x0 - 2.0 * pad_x, 0.015)
+        avail_h = max(y1 - y0 - 0.002, 0.010)
+
+        norm_text = text.replace("\r\n", "\n").replace("\r", "\n")
+        paragraphs = norm_text.split("\n")
+
+        cache: dict[int, tuple[BoxMetrics, object]] = {}
+        compiled_paras: list[list[tuple[str, str, MathNode, BoxMetrics]]] = []
+        for para in paragraphs:
+            if not para:
+                compiled_paras.append([])
+                continue
+            para_tokens: list[tuple[str, str, MathNode, BoxMetrics]] = []
+            for kind, raw in _tokenize_paragraph(para):
+                if kind == "space":
+                    sp_units = sum(3 if ch == "\t" else 1 for ch in raw)
+                    node: MathNode = SpaceNode(0.40 * sp_units)
+                else:
+                    node = _compile_text_ast(raw)
+                bm = _measure_and_compile(node, self.provider, self.rng, cache)
+                para_tokens.append((kind, raw, node, bm))
+            compiled_paras.append(para_tokens)
+
+        def wrap_at_scale(eff_h: float) -> list[tuple[list[tuple[MathNode, BoxMetrics]], bool]]:
+            max_em = max_w / max(eff_h, 1e-5)
+            lines: list[tuple[list[tuple[MathNode, BoxMetrics]], bool]] = []
+            for p_idx, p_toks in enumerate(compiled_paras):
+                if not p_toks:
+                    lines.append(([], True))
+                    continue
+                cur_items: list[tuple[MathNode, BoxMetrics]] = []
+                cur_em = 0.0
+                pending_space: tuple[MathNode, BoxMetrics] | None = None
+                is_para_start = True
+
+                for kind, raw, node, bm in p_toks:
+                    if kind == "space":
+                        if not cur_items and is_para_start:
+                            # Preserve explicit leading indent at paragraph start
+                            if bm.width < max_em:
+                                cur_items.append((node, bm))
+                                cur_em += bm.width
+                        else:
+                            pending_space = (node, bm)
+                        continue
+
+                    is_para_start = False
+                    # Break extra-long words by character only when wider than full box width
+                    if bm.width > max_em and len(raw) > 1:
+                        chunks: list[tuple[MathNode, BoxMetrics]] = []
+                        chunk_items: list[MathNode] = []
+                        chunk_em = 0.0
+                        for ch in raw:
+                            ch_node = SymbolNode(ch)
+                            ch_bm = _measure_and_compile(ch_node, self.provider, self.rng, cache)
+                            add_em = ch_bm.width + (0.06 if chunk_items else 0.0)
+                            if chunk_items and chunk_em + add_em > max_em:
+                                c_seq = SeqNode(chunk_items)
+                                c_bm = _measure_and_compile(c_seq, self.provider, self.rng, cache)
+                                chunks.append((c_seq, c_bm))
+                                chunk_items = [ch_node]
+                                chunk_em = ch_bm.width
+                            else:
+                                chunk_items.append(ch_node)
+                                chunk_em += add_em
+                        if chunk_items:
+                            c_seq = SeqNode(chunk_items)
+                            c_bm = _measure_and_compile(c_seq, self.provider, self.rng, cache)
+                            chunks.append((c_seq, c_bm))
+                    else:
+                        chunks = [(node, bm)]
+
+                    for ch_idx, (w_node, w_bm) in enumerate(chunks):
+                        sp_w = pending_space[1].width if (pending_space is not None and cur_items) else 0.0
+                        if cur_items and (cur_em + sp_w + w_bm.width > max_em):
+                            lines.append((cur_items, False))
+                            cur_items = [(w_node, w_bm)]
+                            cur_em = w_bm.width
+                            pending_space = None
+                        else:
+                            if pending_space is not None and cur_items:
+                                cur_items.append(pending_space)
+                                cur_em += pending_space[1].width
+                            pending_space = None
+                            cur_items.append((w_node, w_bm))
+                            cur_em += w_bm.width
+                        if ch_idx + 1 < len(chunks):
+                            lines.append((cur_items, False))
+                            cur_items = []
+                            cur_em = 0.0
+
+                if cur_items:
+                    lines.append((cur_items, p_idx > 0))
+            return lines
+
+        eff_h = float(char_h)
+        eff_ls = float(line_spacing)
+        wrapped = wrap_at_scale(eff_h)
+        for _ in range(3):
+            n_lines = max(len(wrapped), 1)
+            needed_h = 1.12 * eff_h + max(n_lines - 1, 0) * eff_ls + 0.36 * eff_h
+            if needed_h <= avail_h:
+                break
+            ratio = max(0.50, avail_h / max(needed_h, 1e-6))
+            eff_h = float(char_h) * ratio
+            eff_ls = float(line_spacing) * ratio
+            wrapped = wrap_at_scale(eff_h)
+
+        all_strokes: list[tuple[WorldStroke, float]] = []
+        cur_y = y1 - 1.12 * eff_h
+        bottom_y = cur_y
+        max_x_used = x0 + pad_x
+        emitted_any = False
+
+        for line_idx, (items, para_break) in enumerate(wrapped):
+            if not items:
+                cur_y -= eff_ls
+                continue
+
+            line_w_m = sum(bm.width for _, bm in items) * eff_h
+            jitter = float(self.rng.normal(0.0, 0.0007))
+            line_x = float(np.clip(x0 + pad_x + jitter, x0 + 0.001, max(x0 + 0.001, x1 - pad_x - line_w_m)))
+
+            line_slant = float(self.rng.normal(-0.004, 0.0025))
+            # Keep slanted line ends cleanly inside [y0, y1]
+            if line_w_m > 1e-4:
+                max_up = max(y1 - (cur_y + 1.10 * eff_h), 0.0)
+                max_dn = max((cur_y - 0.35 * eff_h) - y0, 0.0)
+                if line_slant > 0:
+                    line_slant = min(line_slant, max_up / line_w_m)
+                else:
+                    line_slant = max(line_slant, -max_dn / line_w_m)
+
+            line_strokes: list[WorldStroke] = []
+            cx = line_x
+            for item_node, item_bm in items:
+                if not isinstance(item_node, SpaceNode):
+                    _emit_strokes(item_node, cx, cur_y, eff_h, cache, self.rng, line_strokes)
+                cx += item_bm.width * eff_h
+
+            _apply_line_slant(line_strokes, line_x, cur_y, line_slant)
+            max_x_used = max(max_x_used, cx)
+
+            for s_idx, ws in enumerate(line_strokes):
+                if s_idx == 0:
+                    if not emitted_any:
+                        pause = initial_pause_s
+                    else:
+                        pause = thinking_pause_s * (1.30 if para_break else 1.0)
+                else:
+                    pause = 0.0
+                all_strokes.append((ws, pause))
+            if line_strokes:
+                emitted_any = True
+                bottom_y = min(bottom_y, cur_y - 0.35 * eff_h)
+
+            cur_y -= eff_ls
+
+        return all_strokes, bottom_y, max_x_used
+
+    def compose(
+        self,
+        latex_lines: list[str],
+        diagram: DiagramSpec | None = None,
+        char_h: float = 0.010,
+        start_hover_z: float = 0.004,
+        thinking_pause_s: float = 0.24,
+    ) -> TimedTrajectory:
+        """Compile math steps and optional right-column diagram into a 500 Hz 3D trajectory."""
+        px, py, _ = self.paper_pos
+        left_x = px - 0.095 if diagram is not None else px - 0.085
+        top_y = py + 0.048
+        max_left_col_w = 0.128 if diagram is not None else 0.185
+
+        all_strokes = self._emit_latex_lines(
+            latex_lines=latex_lines,
+            left_x=left_x,
+            top_y=top_y,
+            max_col_w=max_left_col_w,
+            char_h=char_h,
+            thinking_pause_s=thinking_pause_s,
+            min_y=None,
+            initial_pause_s=0.0,
+        )
+
+        if diagram is not None:
+            diag_box = (px + 0.044, py - 0.045, px + 0.105, py + 0.045)
+            diag_strokes = compose_diagram(diagram, diag_box, self.provider, self.rng)
+            for d_idx, ws in enumerate(diag_strokes):
+                all_strokes.append((ws, thinking_pause_s if (d_idx == 0 and all_strokes) else 0.0))
+
+        return self.compose_strokes(all_strokes, start_hover_z=start_hover_z)
+
+    def compose_text(
+        self,
+        text: str,
+        char_h: float = 0.0095,
+        line_spacing: float = 0.017,
+        start_hover_z: float = 0.004,
+        thinking_pause_s: float = 0.16,
+        box_xy: tuple[float, float, float, float] | None = None,
+    ) -> TimedTrajectory:
+        """Compose multi-line word-wrapped English & Turkish prose inside box_xy."""
+        px, py, _ = self.paper_pos
+        if box_xy is None:
+            box_xy = (px - 0.115, py - 0.075, px + 0.115, py + 0.055)
+        all_strokes, _, _ = self._layout_and_emit_text(
+            text=text,
+            box_xy=box_xy,
+            char_h=char_h,
+            line_spacing=line_spacing,
+            thinking_pause_s=thinking_pause_s,
+            initial_pause_s=0.0,
+        )
+        return self.compose_strokes(all_strokes, start_hover_z=start_hover_z)
+
+    def compose_drawing(
+        self,
+        strokes: list[WorldStroke],
+        start_hover_z: float = 0.004,
+        section_pause_s: float = 0.12,
+    ) -> TimedTrajectory:
+        """Emit freehand drawing strokes into a smooth 500 Hz 3D trajectory."""
+        all_strokes: list[tuple[WorldStroke, float]] = []
+        prev_end: np.ndarray | None = None
+        for ws in strokes:
+            if len(ws.points_xy) == 0:
+                continue
+            pause = 0.0
+            if prev_end is not None and section_pause_s > 0.0:
+                if float(np.linalg.norm(ws.points_xy[0, :2] - prev_end[:2])) > 0.032:
+                    pause = section_pause_s
+            all_strokes.append((ws, pause))
+            prev_end = ws.points_xy[-1]
+        return self.compose_strokes(all_strokes, start_hover_z=start_hover_z)
+
+    def compose_mixed_page(
+        self,
+        heading_text: str | None = None,
+        text_blocks: list[str] | None = None,
+        latex_lines: list[str] | None = None,
+        diagram: DiagramSpec | None = None,
+        drawing_strokes: list[WorldStroke] | None = None,
+        char_h: float = 0.0095,
+        start_hover_z: float = 0.004,
+        thinking_pause_s: float = 0.22,
+    ) -> TimedTrajectory:
+        """Compose a balanced non-overlapping A4 page combining heading, prose, LaTeX, diagram, and/or drawing."""
+        px, py, _ = self.paper_pos
+        x_min, y_min, x_max, y_max = px - 0.130, py - 0.088, px + 0.130, py + 0.060
+
+        clean_texts = [t for t in (text_blocks or []) if t and t.strip()]
+        clean_latex = [ln for ln in (latex_lines or []) if ln and ln.strip()]
+        clean_drawing = [ws for ws in (drawing_strokes or []) if len(ws.points_xy) > 0]
+
+        all_strokes: list[tuple[WorldStroke, float]] = []
+        body_top = y_max
+
+        # 1. Optional top handwritten heading + subtle underline
+        if heading_text and heading_text.strip():
+            head_h = min(char_h * 1.12, 0.011)
+            head_box = (x_min, max(y_max - 0.024, y_min + 0.04), x_max, y_max)
+            h_strokes, h_bottom, h_max_x = self._layout_and_emit_text(
+                text=heading_text.strip(),
+                box_xy=head_box,
+                char_h=head_h,
+                line_spacing=head_h * 1.55,
+                thinking_pause_s=thinking_pause_s * 0.6,
+                initial_pause_s=0.0,
+            )
+            all_strokes.extend(h_strokes)
+            rule_y = max(y_min + 0.03, h_bottom - 0.0025)
+            rule_x1 = min(x_max - 0.002, max(x_min + 0.04, h_max_x + 0.004))
+            rule_pts = np.array(
+                [
+                    [x_min + 0.002, rule_y],
+                    [0.5 * (x_min + rule_x1), rule_y + float(self.rng.normal(0.0, 0.0003))],
+                    [rule_x1, rule_y + float(self.rng.normal(0.0, 0.0003))],
+                ],
+                dtype=float,
+            )
+            all_strokes.append((WorldStroke(eval_catmull_rom(rule_pts, samples_per_seg=10), speed_scale=1.10, pressure_scale=0.90), 0.0))
+            body_top = rule_y - 0.006
+
+        has_left = bool(clean_texts) or bool(clean_latex)
+        has_right = (diagram is not None) or bool(clean_drawing)
+
+        if has_left and has_right:
+            left_box = (x_min, y_min, px + 0.006, body_top)
+            right_box = (px + 0.016, y_min, x_max, body_top)
+        elif has_left:
+            left_box = (x_min, y_min, x_max, body_top)
+            right_box = None
+        elif has_right:
+            left_box = None
+            right_box = (x_min, y_min, x_max, body_top)
+        else:
+            return self.compose_strokes(all_strokes, start_hover_z=start_hover_z)
+
+        # 2. Left column: prose text blocks and/or 2D LaTeX steps
+        if left_box is not None:
+            lx0, ly0, lx1, ly1 = left_box
+            body_h = max(ly1 - ly0, 0.020)
+            latex_top = ly1
+
+            if clean_texts:
+                max_text_h = 0.46 * body_h if clean_latex else body_h
+                text_y0 = max(ly0, ly1 - max_text_h)
+                text_box = (lx0, text_y0, lx1, ly1)
+                combined_prose = "\n".join(clean_texts)
+                t_strokes, t_bottom, _ = self._layout_and_emit_text(
+                    text=combined_prose,
+                    box_xy=text_box,
+                    char_h=min(char_h, 0.0092),
+                    line_spacing=min(char_h * 1.65, 0.0155),
+                    thinking_pause_s=thinking_pause_s * 0.75,
+                    initial_pause_s=thinking_pause_s if all_strokes else 0.0,
+                )
+                all_strokes.extend(t_strokes)
+                latex_top = max(ly0 + 0.015, min(t_bottom, ly1 - 0.012))
+
+            if clean_latex:
+                l_strokes = self._emit_latex_lines(
+                    latex_lines=clean_latex,
+                    left_x=lx0 + 0.002,
+                    top_y=latex_top - 0.013,
+                    max_col_w=max(lx1 - lx0 - 0.004, 0.04),
+                    char_h=char_h,
+                    thinking_pause_s=thinking_pause_s,
+                    min_y=ly0 + 0.002,
+                    initial_pause_s=thinking_pause_s if all_strokes else 0.0,
+                )
+                all_strokes.extend(l_strokes)
+
+        # 3. Right column: vector diagram and/or freehand drawing
+        if right_box is not None:
+            rx0, ry0, rx1, ry1 = right_box
+            if diagram is not None and clean_drawing:
+                mid_y = 0.5 * (ry0 + ry1)
+                diag_box = (rx0, mid_y + 0.004, rx1, ry1)
+                draw_box = (rx0, ry0, rx1, mid_y - 0.004)
+            elif diagram is not None:
+                diag_box = right_box
+                draw_box = None
+            else:
+                diag_box = None
+                draw_box = right_box
+
+            if diagram is not None and diag_box is not None:
+                diag_strokes = compose_diagram(diagram, diag_box, self.provider, self.rng)
+                for d_idx, ws in enumerate(diag_strokes):
+                    pause = thinking_pause_s if (d_idx == 0 and all_strokes) else 0.0
+                    all_strokes.append((ws, pause))
+
+            if clean_drawing and draw_box is not None:
+                fitted = _fit_strokes_to_box(clean_drawing, draw_box, pad_frac=0.04)
+                prev_end: np.ndarray | None = None
+                for f_idx, ws in enumerate(fitted):
+                    pause = 0.0
+                    if f_idx == 0 and all_strokes:
+                        pause = thinking_pause_s
+                    elif prev_end is not None and float(np.linalg.norm(ws.points_xy[0, :2] - prev_end[:2])) > 0.032:
+                        pause = 0.12
+                    all_strokes.append((ws, pause))
+                    prev_end = ws.points_xy[-1]
+
+        return self.compose_strokes(all_strokes, start_hover_z=start_hover_z)
