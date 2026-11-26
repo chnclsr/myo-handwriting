@@ -15,9 +15,9 @@ NIB_RADIUS = 0.0012
 PAPER_DEFAULT_POS = (0.10, -0.42, 1.00)
 PAPER_DEFAULT_HALF = (0.148, 0.105)  # Landscape A4: 296 mm x 210 mm
 PEN_GRIP_LOCAL: dict[str, tuple[float, float, float]] = {
-    "thumb_tip": (-0.0036, -0.0012, 0.0343),
-    "index_tip": (-0.0011, 0.0055, 0.0294),
-    "middle_tip": (0.0045, -0.0046, 0.0323),
+    "thumb_tip": (-0.0029, 0.0020, 0.0344),
+    "index_tip": (0.0037, 0.0045, 0.0293),
+    "middle_tip": (-0.0009, -0.0066, 0.0323),
     "hand_web": (0.0000, 0.0000, 0.1064),
 }
 
@@ -45,8 +45,8 @@ def _camera_lookat_xyaxes(
 
 
 def pen_writing_quat() -> np.ndarray:
-    """Return quaternion (w, x, y, z) so pen +Z barrel leans back into right thumb-index web (+X, -Y, +Z)."""
-    z_axis = np.array([0.24, -0.57, 0.785], dtype=float)
+    """Return quaternion (w, x, y, z) so pen +Z barrel leans back into right thumb-index web (-X, -Y, +Z)."""
+    z_axis = np.array([-0.3664, -0.6078, 0.7045], dtype=float)
     z_axis /= np.linalg.norm(z_axis)
     up_ref = np.array([0.0, 0.35, 0.94], dtype=float)
     y_axis = up_ref - np.dot(up_ref, z_axis) * z_axis
@@ -187,7 +187,7 @@ def build_handwriting_xml(
     <camera name="left_quarter_cam" pos="{left_q_pos[0]:.6f} {left_q_pos[1]:.6f} {left_q_pos[2]:.6f}" xyaxes="{left_q_xyaxes}" fovy="40"/>
     <camera name="over_shoulder_cam" pos="{over_sh_pos[0]:.6f} {over_sh_pos[1]:.6f} {over_sh_pos[2]:.6f}" xyaxes="{over_sh_xyaxes}" fovy="38"/>
     <camera name="grip_cam" pos="{px - 0.18} {py - 0.12} {pz + 0.14}" xyaxes="0.55 -0.83 0 0.45 0.30 0.84" fovy="38"/>
-    <camera name="top_cam" pos="{px} {py} {pz + 0.40}" xyaxes="1 0 0 0 1 0" fovy="36"/>
+    <camera name="top_cam" pos="{px} {py} {pz + 0.46}" xyaxes="1 0 0 0 1 0" fovy="42"/>
 
     <!-- Desk & Solid 20mm Compliant Notebook Paper Pad (top surface at z = pz) -->
     <geom name="desk_geom" type="box" pos="{px} {py} {pz - 0.042}" size="0.85 0.70 0.02" material="desk_mat" contype="2" conaffinity="2"/>
@@ -212,8 +212,8 @@ def build_handwriting_xml(
       <site name="pen_web_site" pos="{gw_s}" size="0.003" rgba="1 1 0 0" group="3"/>
     </body>
 
-    <!-- Upright seated right-handed human writer (OpenSim +X=fwd,+Y=up,+Z=right -> MuJoCo +Y=fwd,+Z=up,+X=right) -->
-    <body name="full_body" pos="{px + 0.05:.6f} {py - 0.35:.6f} {pz + 0.28:.6f}" xyaxes="0 1 0 0 0 1">
+    <!-- Upright seated right-handed human writer (SW-to-NE forearm approach, -20 deg natural torso angle) -->
+    <body name="full_body" pos="{px - 0.365:.6f} {py - 0.335:.6f} {pz + 0.255:.6f}" xyaxes="0.342020 0.939693 0.000000 0.000000 0.000000 1.000000">
       {chain_inner}
     </body>
   </worldbody>

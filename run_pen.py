@@ -1,14 +1,29 @@
 """Run unified arm-free MuJoCo physical pen handwriting, writing, and sketching simulation."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import re
+import sys
 import time
+from pathlib import Path
 import imageio
 import mujoco
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
+
+from live_pen_view import LivePenScene, LivePenView, LiveViewClosed
+from pen_art import board_ink_map, pen_paths_to_strokes
+from stroke_pacing import INK_FORCE_N, StrokePacer
+
+for _stream in (sys.stdout, sys.stderr):
+    # Math output (Sigma, lambda, ...) must survive non-UTF Windows console code pages.
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, ValueError):
+        pass
+
 
 _TR_SLUG_MAP = str.maketrans("çÇğĞıİöÖşŞüÜ²³−", "cCgGiIoOsSuU23-")
 
@@ -30,7 +45,6 @@ def _auto_video_filename(
     problem: str | None = None,
     ask: str | None = None,
     ask_task_type: str | None = None,
-    write_text: str | None = None,
     draw_preset: str | None = None,
     draw_title: str | None = None,
     showcase: bool = False,
@@ -42,9 +56,6 @@ def _auto_video_filename(
     elif showcase:
         prefix = "showcase"
         slug = _slugify_task(problem or "demo")
-    elif write_text is not None:
-        prefix = "write"
-        slug = _slugify_task(write_text)
     elif draw_preset is not None or draw_title is not None:
         prefix = "draw"
         slug = _slugify_task(draw_preset or draw_title or "sketch")
@@ -93,7 +104,6 @@ def _load_style_provider(proj_dir: str, style_mode: str, seed: int, style_temp: 
 def _resolve_paper_style(
     paper_style: str,
     showcase: bool,
-    write_text: str | None,
     draw_preset: str | None,
     draw_json: str | None,
 ) -> str:
@@ -102,8 +112,6 @@ def _resolve_paper_style(
         return paper_style
     if showcase:
         return "exam"
-    if write_text is not None:
-        return "ruled"
     if draw_preset is not None or draw_json is not None:
         return "sketch"
     return "exam"
@@ -116,9 +124,11 @@ def _draw_paper_background(
     paper_pos: np.ndarray,
     paper_half: tuple[float, float],
     show_graph_label: bool = False,
+    page_number: int = 1,
+    page_count: int = 1,
 ) -> None:
     """Render subtle exam, ruled notebook, or sketchbook markings onto the A4 canvas."""
-    if style == "blank":
+    if style in ("blank", "whiteboard"):
         return
 
     w, h = paper_img.size
@@ -127,6 +137,33 @@ def _draw_paper_background(
     font = _load_header_font(int(round(30 * scale)))
     sub_font = _load_header_font(int(round(18 * scale)))
     px, py = float(paper_pos[0]), float(paper_pos[1])
+
+    if style == "booklet":
+        left, right = int(w * 0.06), int(w * 0.94)
+        top, divider = int(h * 0.055), int(h * 0.18)
+        draw.text((left, int(h * 0.018)), f"Question {page_number} / {page_count}", font=sub_font, fill=(75, 86, 100))
+        words = header_text.split()
+        for size in range(int(31 * scale), int(14 * scale) - 1, -1):
+            font = _load_header_font(size)
+            lines = []
+            line = ""
+            for word in words:
+                candidate = f"{line} {word}" if line else word
+                if line and draw.textlength(candidate, font=font) > right - left:
+                    lines.append(line)
+                    line = word
+                else:
+                    line = candidate
+            lines.append(line)
+            label = "\n".join(lines)
+            bounds = draw.multiline_textbbox((left, top), label, font=font)
+            if bounds[2] <= right and bounds[3] < divider - 4:
+                draw.multiline_text((left, top), label, font=font, fill=(30, 35, 44))
+                break
+        else:
+            raise ValueError("The printed question is too long to fit in the page header.")
+        draw.line((left, divider, right, divider), fill=(200, 205, 212), width=max(1, round(scale)))
+        return
 
     if style == "ruled":
         # Faint vertical left margin rule and light horizontal notebook lines
@@ -251,6 +288,11 @@ def run_pen_simulation(
     llm_key: str | None = None,
     camera: str = "reader_cam",
     paper_style: str = "auto",
+    pacing: str = "adaptive",
+    page_number: int = 1,
+    page_count: int = 1,
+    live_view: LivePenView | None = None,
+    live_scene: LivePenScene | None = None,
 ) -> dict[str, float]:
     """Execute an arm-free 6-DOF physical pen simulation in MuJoCo and return tracking/contact metrics."""
     from drawing_engine import compose_custom_drawing, compose_drawing_preset
@@ -260,6 +302,8 @@ def run_pen_simulation(
     from pen_scene import NIB_RADIUS, PAPER_DEFAULT_HALF, PAPER_DEFAULT_POS, build_pen_only_xml, prepare_pen_model
     from problem_solver import solve_math_problem
 
+    if write_text is not None:
+        raise ValueError("Dictation is disabled. Supply a question with --ask or --booklet.")
     proj_dir = os.path.dirname(os.path.abspath(__file__))
     if out_dir is None:
         out_dir = proj_dir
@@ -285,83 +329,21 @@ def run_pen_simulation(
 
     data = mujoco.MjData(model)
     dt = float(model.opt.timestep)
+    if pacing not in ("adaptive", "fixed"):
+        raise ValueError(f"Unknown pen pacing mode: {pacing}")
+    pacer = StrokePacer(dt) if pacing == "adaptive" else None
     rng = np.random.default_rng(seed)
     composer = PageComposer(paper_pos=paper_pos, dt=dt, provider=provider, seed=seed)
 
     # Compose mode-specific trajectory & header
-    resolved_paper_style = _resolve_paper_style(paper_style, showcase, write_text, draw_preset, draw_json)
+    resolved_paper_style = _resolve_paper_style(paper_style, showcase, draw_preset, draw_json)
     show_graph_label = False
     ask_task_type: str | None = None
     resolved_draw_title: str | None = None
     resolved_prob_str: str | None = None
+    sketch = None
 
-    if ask is not None:
-        brain = PenBrain(mode=brain_mode, llm_url=llm_url, llm_model=llm_model, llm_key=llm_key)
-        page_plan = brain.plan(ask, include_diagram=include_diagram)
-        ask_task_type = page_plan.task_type
-        print(f"Brain: {page_plan.brain_source} | Task: {page_plan.task_type}")
-        for vnote in page_plan.verification_notes:
-            print(f"Brain note: {vnote}")
-
-        resolved_paper_style = page_plan.paper_style if paper_style == "auto" else paper_style
-        draw_box = (px - 0.11, py - 0.08, px + 0.11, py + 0.055)
-        drawing_strokes = None
-        if page_plan.drawing_spec is not None:
-            _, drawing_strokes = compose_custom_drawing(page_plan.drawing_spec, draw_box, provider, rng)
-        elif page_plan.drawing_preset is not None:
-            _, drawing_strokes = compose_drawing_preset(page_plan.drawing_preset, draw_box, provider, rng)
-
-        if (
-            page_plan.task_type == "solve"
-            and not page_plan.text_blocks
-            and not drawing_strokes
-            and not page_plan.heading_text
-        ):
-            traj = composer.compose(
-                latex_lines=page_plan.latex_lines,
-                diagram=page_plan.diagram if include_diagram else None,
-                char_h=0.010,
-                start_hover_z=0.004,
-            )
-            show_graph_label = bool(include_diagram and page_plan.diagram is not None)
-        elif (
-            page_plan.task_type == "write"
-            and not page_plan.latex_lines
-            and not drawing_strokes
-            and page_plan.diagram is None
-            and not page_plan.heading_text
-        ):
-            traj = composer.compose_text(
-                "\n".join(page_plan.text_blocks),
-                char_h=0.0095,
-                line_spacing=0.017,
-                start_hover_z=0.004,
-                thinking_pause_s=0.16,
-                box_xy=None,
-            )
-        elif (
-            page_plan.task_type == "draw"
-            and drawing_strokes
-            and not page_plan.text_blocks
-            and not page_plan.latex_lines
-            and page_plan.diagram is None
-            and not page_plan.heading_text
-        ):
-            traj = composer.compose_drawing(drawing_strokes, start_hover_z=0.004, section_pause_s=0.12)
-        else:
-            traj = composer.compose_mixed_page(
-                heading_text=page_plan.heading_text,
-                text_blocks=page_plan.text_blocks,
-                latex_lines=page_plan.latex_lines,
-                diagram=page_plan.diagram if include_diagram else None,
-                drawing_strokes=drawing_strokes,
-                char_h=0.0092,
-                start_hover_z=0.004,
-                thinking_pause_s=0.22,
-            )
-        header_text = page_plan.header_text
-        mode_desc = f"Ask ({page_plan.task_type} via {page_plan.brain_source})"
-    elif showcase:
+    if showcase:
         showcase_prob = "int_0^2 x^2 dx" if (not problem or problem == "x^2 - 5x + 6 = 0") else problem
         resolved_prob_str = showcase_prob
         if (llm_url and llm_model) or brain_mode in ("llm", "vibe"):
@@ -390,18 +372,6 @@ def run_pen_simulation(
         )
         header_text = f"Showcase:  {header_prob}  &  {sketch_title}"
         mode_desc = f"Showcase ({showcase_prob} + house)"
-    elif write_text is not None:
-        clean_text = write_text.replace("\\n", "\n")
-        traj = composer.compose_text(
-            clean_text,
-            char_h=0.0095,
-            line_spacing=0.017,
-            start_hover_z=0.004,
-            thinking_pause_s=0.16,
-            box_xy=None,
-        )
-        header_text = "Notes  —  Autonomous Physical Pen Writing"
-        mode_desc = f"Write ({len(clean_text)} chars)"
     elif draw_preset is not None or draw_json is not None:
         draw_box = (px - 0.11, py - 0.08, px + 0.11, py + 0.055)
         if draw_json is not None:
@@ -415,30 +385,40 @@ def run_pen_simulation(
         header_text = f"Sketch:  {title}"
         mode_desc = f"Drawing ({title})"
     else:
-        prob_str = problem if (problem and problem.strip()) else "x^2 - 5x + 6 = 0"
-        resolved_prob_str = prob_str
-        if (llm_url and llm_model) or brain_mode in ("llm", "vibe"):
-            b_mode = brain_mode if brain_mode in ("llm", "vibe") else "llm"
-            brain = PenBrain(mode=b_mode, llm_url=llm_url, llm_model=llm_model, llm_key=llm_key)
-            p_plan = brain.plan(prob_str, include_diagram=include_diagram)
-            for vnote in p_plan.verification_notes:
-                print(f"Brain note: {vnote}")
-            latex_lines = p_plan.latex_lines
-            diagram_obj = p_plan.diagram if include_diagram else None
-            header_text = p_plan.header_text
+        question = ask if ask is not None else problem
+        if question is None or not question.strip():
+            raise ValueError("A question page needs a question.")
+        brain = PenBrain(mode=brain_mode, llm_url=llm_url, llm_model=llm_model, llm_key=llm_key)
+        plan = brain.solve_question(question, include_diagram=include_diagram, allow_drawing=ask is not None)
+        header_text = question
+        resolved_prob_str = question
+        ask_task_type = plan.task_type
+        resolved_paper_style = plan.paper_style
+        print(question)
+        if plan.task_type == "draw":
+            sketch = plan.sketch
+            draw_box = (px - 0.082, py - 0.082, px + 0.082, py + 0.082)
+            strokes = pen_paths_to_strokes(sketch.paths, draw_box)
+            traj = composer.compose_drawing(strokes)
+            mode_desc = f"Model-controlled drawing ({plan.brain_source})"
+            print(f"Drawing pass 1/3: {len(sketch.paths)} outline strokes.")
+            upper_ink_limit = paper_half[1]
         else:
-            plan = solve_math_problem(prob_str, include_diagram=include_diagram)
-            latex_lines = [st.latex for st in plan.steps]
-            diagram_obj = plan.diagram if include_diagram else None
-            header_text = plan.question_text
-        traj = composer.compose(
-            latex_lines=latex_lines,
-            diagram=diagram_obj,
-            char_h=0.010,
-            start_hover_z=0.004,
-        )
-        show_graph_label = bool(include_diagram and diagram_obj is not None)
-        mode_desc = f"Problem ({header_text})"
+            status = "Unsolved question" if plan.task_type == "unsolved" else "Question"
+            mode_desc = f"{status} {page_number}/{page_count} ({plan.brain_source})"
+            for line in plan.text_blocks:
+                print(line)
+            drawing_strokes = None
+            if plan.drawing_spec:
+                box = (px + 0.016, py - 0.088, px + 0.130, py + 0.060)
+                _, drawing_strokes = compose_custom_drawing(plan.drawing_spec, box, provider, rng)
+            traj = composer.compose_mixed_page(text_blocks=plan.text_blocks, drawing_strokes=drawing_strokes,
+                                              char_h=0.0065, thinking_pause_s=0.25)
+            upper_ink_limit = 0.065
+        written = traj.targets[traj.pen_down, :2] - paper_pos[:2]
+        if (not len(written) or np.any(np.abs(written[:, 0]) > paper_half[0])
+                or np.any(written[:, 1] > upper_ink_limit) or np.any(written[:, 1] < -paper_half[1])):
+            raise ValueError("The pen plan has no strokes or extends outside its writing area.")
 
     n_steps = len(traj.targets)
     print(f"Mode: {mode_desc} | Style: {active_style} | Camera: {camera} | Paper: {resolved_paper_style}")
@@ -468,24 +448,26 @@ def run_pen_simulation(
         )
         mujoco.mj_step(model, data)
 
-    vels, accs = compute_trajectory_derivatives(traj.targets, dt)
-    vel_norms = np.linalg.norm(vels, axis=1)
+    def motion_inputs(trajectory):
+        vels, accs = compute_trajectory_derivatives(trajectory.targets, dt)
+        pause_windows = np.zeros(len(trajectory.targets), dtype=bool)
+        pause_half_win = max(1, int(round(0.050 / dt)))
+        for event_step, label in trajectory.events:
+            if "pause" in label.lower():
+                lo = max(0, event_step - pause_half_win)
+                hi = event_step + pause_half_win + 1
+                pause_windows[lo:hi] = True
+        return vels, accs, np.linalg.norm(vels, axis=1), pause_windows
 
-    # Precompute ±50 ms windows around trajectory pause markers
-    near_pause_event = np.zeros(n_steps, dtype=bool)
-    pause_half_win = max(1, int(round(0.050 / dt)))
-    for ev_step, ev_label in traj.events:
-        if "pause" in ev_label.lower():
-            lo = max(0, int(ev_step) - pause_half_win)
-            hi = min(n_steps, int(ev_step) + pause_half_win + 1)
-            near_pause_event[lo:hi] = True
+    vels, accs, vel_norms, near_pause_event = motion_inputs(traj)
 
     tex_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_TEXTURE, "paper_tex")
     tex_w, tex_h = int(model.tex_width[tex_id]), int(model.tex_height[tex_id])
     tex_adr = int(model.tex_adr[tex_id])
     canvas_w, canvas_h = tex_w * 2, tex_h * 2
 
-    paper_canvas = Image.new("RGB", (canvas_w, canvas_h), (247, 245, 237))
+    white_surface = resolved_paper_style in ("booklet", "whiteboard")
+    paper_canvas = Image.new("RGB", (canvas_w, canvas_h), "white" if white_surface else (247, 245, 237))
     _draw_paper_background(
         paper_canvas,
         style=resolved_paper_style,
@@ -493,8 +475,13 @@ def run_pen_simulation(
         paper_pos=paper_pos,
         paper_half=paper_half,
         show_graph_label=show_graph_label,
+        page_number=page_number, page_count=page_count,
     )
     draw = ImageDraw.Draw(paper_canvas)
+    if sketch is not None:
+        x0, y1 = _world_to_pixel(np.array(draw_box[:2]), paper_pos, paper_half, canvas_w, canvas_h)
+        x1, y0 = _world_to_pixel(np.array(draw_box[2:]), paper_pos, paper_half, canvas_w, canvas_h)
+        sketch_crop = tuple(round(value) for value in (x0, y0, x1, y1))
 
     is_follow_cam = camera == "follow_cam"
     follow_offset = (
@@ -504,14 +491,13 @@ def run_pen_simulation(
     )
     follow_target = data.site_xpos[ctrl.s_pen_tip].copy()
 
-    renderer = mujoco.Renderer(model, height=720, width=1280) if render_video else None
+    renderer = None
     writer = None
     if out_video is None or not str(out_video).strip() or str(out_video).strip().lower() == "auto":
         resolved_out_video = _auto_video_filename(
             problem=resolved_prob_str or problem,
             ask=ask,
             ask_task_type=ask_task_type,
-            write_text=write_text,
             draw_preset=draw_preset,
             draw_title=resolved_draw_title,
             showcase=showcase,
@@ -519,13 +505,8 @@ def run_pen_simulation(
     else:
         resolved_out_video = str(out_video).strip()
     video_path = resolved_out_video if os.path.isabs(resolved_out_video) else os.path.join(out_dir, resolved_out_video)
-    if render_video:
-        video_parent = os.path.dirname(os.path.abspath(video_path))
-        if video_parent:
-            os.makedirs(video_parent, exist_ok=True)
-        writer = imageio.get_writer(video_path, fps=30, codec="libx264", quality=8)
-
     render_every = max(1, int(round(1.0 / (30.0 * dt))))
+    live_title = f"MuJoCo · Canlı kamera · {page_number}/{page_count} · {camera}"
     mid_step = n_steps // 2
     mid_saved = False
     final_frame: np.ndarray | None = None
@@ -544,110 +525,186 @@ def run_pen_simulation(
     max_qvel = 0.0
 
     t0 = time.time()
-    for step in range(n_steps):
-        pen_down = bool(traj.pen_down[step])
-        is_paused = (not pen_down) and (vel_norms[step] < 1e-4 or bool(near_pause_event[step]))
+    step = 0  # Planned sample. Physics time advances even while a sample is held.
+    tick = 0
+    holding = False
+    down_ticks = 0
+    paper_texture_dirty = True
+    live_display = live_scene if live_scene is not None else live_view
+    try:
+        if render_video or live_view is not None:
+            renderer = mujoco.Renderer(model, height=720, width=1280)
+        if render_video:
+            os.makedirs(os.path.dirname(os.path.abspath(video_path)), exist_ok=True)
+            writer = imageio.get_writer(video_path, fps=30, codec="libx264", quality=8)
+        if live_scene is not None:
+            live_scene.begin_page(model, data, paper_pos)
+        live_start = time.monotonic()
+        while True:
+            if step == n_steps:
+                if sketch is None or sketch.completed_passes == 3:
+                    break
+                print(f"Model reviewing board for pass {sketch.completed_passes + 1}/3.", flush=True)
+                ink_map = board_ink_map(paper_canvas.crop(sketch_crop))
+                if live_display is None:
+                    paths = brain.continue_sketch(question, sketch, ink_map)
+                else:
+                    with ThreadPoolExecutor(max_workers=1) as executor:
+                        response = executor.submit(brain.continue_sketch, question, sketch, ink_map)
+                        while not response.done():
+                            live_display.poll()
+                            time.sleep(0.05)
+                        paths = response.result()
+                sketch.completed_passes += 1
+                if not paths:
+                    break
+                strokes = pen_paths_to_strokes(paths, draw_box)
+                sketch.paths.extend(paths)
+                print(f"Drawing pass {sketch.completed_passes}/3: {len(paths)} strokes.", flush=True)
+                hover = data.site_xpos[ctrl.s_pen_tip].copy()
+                hover[2] -= NIB_RADIUS
+                traj = composer.compose_drawing(strokes, from_hover=hover)
+                n_steps = len(traj.targets)
+                vels, accs, vel_norms, near_pause_event = motion_inputs(traj)
+                step = 0
+                live_start = time.monotonic() - tick * dt
 
-        ctrl.step_control(
-            data,
-            traj.targets[step],
-            pen_down=pen_down,
-            target_force_n=float(traj.forces[step]),
-            tip_vel_ff=vels[step],
-            tip_acc_ff=accs[step],
-            t_sec=step * dt,
-            is_paused=is_paused,
-        )
-        mujoco.mj_step(model, data)
+            pen_down = bool(traj.pen_down[step])
+            is_paused = (not pen_down) and (vel_norms[step] < 1e-4 or bool(near_pause_event[step]))
 
-        if not np.all(np.isfinite(data.qpos)) or not np.all(np.isfinite(data.qvel)):
-            raise FloatingPointError(f"Non-finite MuJoCo state encountered at step {step}.")
+            ctrl.step_control(
+                data,
+                traj.targets[step],
+                pen_down=pen_down,
+                target_force_n=float(traj.forces[step]),
+                tip_vel_ff=zero_vec if holding else vels[step],
+                tip_acc_ff=zero_vec if holding else accs[step],
+                t_sec=tick * dt,
+                is_paused=is_paused,
+            )
+            mujoco.mj_step(model, data)
 
-        max_qvel = max(max_qvel, float(np.max(np.abs(data.qvel))))
-        barrel_axes.append(data.xmat[ctrl.pen_body_id].reshape(3, 3)[:, 2].copy())
+            if not np.all(np.isfinite(data.qpos)) or not np.all(np.isfinite(data.qvel)):
+                raise FloatingPointError(f"Non-finite MuJoCo state encountered at step {step}.")
 
-        is_active_stroke = bool(
-            pen_down
-            and step > 0
-            and traj.pen_down[step - 1]
-            and np.linalg.norm(traj.targets[step, :2] - traj.targets[step - 1, :2]) > 1e-7
-        )
-        if is_active_stroke:
-            active_down_steps += 1
+            max_qvel = max(max_qvel, float(np.max(np.abs(data.qvel))))
+            barrel_axes.append(data.xmat[ctrl.pen_body_id].reshape(3, 3)[:, 2].copy())
 
-        touching, cpos, fn = ctrl.get_nib_contact(data)
-        if pen_down and touching:
-            down_contacts_touch += 1
+            is_active_stroke = bool(
+                pen_down
+                and not holding
+                and step > 0
+                and traj.pen_down[step - 1]
+                and np.linalg.norm(traj.targets[step, :2] - traj.targets[step - 1, :2]) > 1e-7
+            )
             if is_active_stroke:
-                active_down_touch += 1
+                active_down_steps += 1
 
-        # Physical contact ink deposition ONLY from genuine MuJoCo nib-to-paper contact
-        if touching and fn > 0.05:
-            if pen_down:
+            touching, cpos, fn = ctrl.get_nib_contact(data)
+            if pen_down and touching:
+                down_contacts_touch += 1
+                if is_active_stroke:
+                    active_down_touch += 1
+
+            # Physical contact ink deposition ONLY from genuine MuJoCo nib-to-paper contact
+            if touching and fn > INK_FORCE_N:
+                paper_texture_dirty = True
+                if pen_down:
+                    max_hover_drag_mm = _flush_hover_run(cur_hover_run, max_hover_drag_mm)
+                    down_contacts_fn += 1
+                    forces_down.append(fn)
+                else:
+                    hover_contacts += 1
+                    cur_hover_run.append(cpos[:2].copy())
+
+                px_coord = _world_to_pixel(cpos[:2], paper_pos, paper_half, canvas_w, canvas_h)
+                width_px = max(3, int(round(3.6 + 1.8 * min(fn, 1.5))))
+                shade = int(np.clip(round(12.0 * min(fn, 1.2)), 0, 14))
+                ink_rgb = (24 - shade // 2, 44 - shade // 2, 124 - shade)
+                if prev_px is not None and np.hypot(px_coord[0] - prev_px[0], px_coord[1] - prev_px[1]) < 40.0:
+                    draw.line([prev_px, px_coord], fill=ink_rgb, width=width_px)
+                    r = width_px * 0.45
+                    draw.ellipse([px_coord[0] - r, px_coord[1] - r, px_coord[0] + r, px_coord[1] + r], fill=ink_rgb)
+                else:
+                    r = max(2.0, width_px * 0.5)
+                    draw.ellipse([px_coord[0] - r, px_coord[1] - r, px_coord[0] + r, px_coord[1] + r], fill=ink_rgb)
+                prev_px = px_coord
+            else:
                 max_hover_drag_mm = _flush_hover_run(cur_hover_run, max_hover_drag_mm)
-                down_contacts_fn += 1
-                forces_down.append(fn)
-            else:
-                hover_contacts += 1
-                cur_hover_run.append(cpos[:2].copy())
+                prev_px = None
 
-            px_coord = _world_to_pixel(cpos[:2], paper_pos, paper_half, canvas_w, canvas_h)
-            width_px = max(3, int(round(3.6 + 1.8 * min(fn, 1.5))))
-            shade = int(np.clip(round(12.0 * min(fn, 1.2)), 0, 14))
-            ink_rgb = (24 - shade // 2, 44 - shade // 2, 124 - shade)
-            if prev_px is not None and np.hypot(px_coord[0] - prev_px[0], px_coord[1] - prev_px[1]) < 40.0:
-                draw.line([prev_px, px_coord], fill=ink_rgb, width=width_px)
-                r = width_px * 0.45
-                draw.ellipse([px_coord[0] - r, px_coord[1] - r, px_coord[0] + r, px_coord[1] + r], fill=ink_rgb)
-            else:
-                r = max(2.0, width_px * 0.5)
-                draw.ellipse([px_coord[0] - r, px_coord[1] - r, px_coord[0] + r, px_coord[1] + r], fill=ink_rgb)
-            prev_px = px_coord
-        else:
-            max_hover_drag_mm = _flush_hover_run(cur_hover_run, max_hover_drag_mm)
-            prev_px = None
-
-        if pen_down:
             tip_pos = data.site_xpos[ctrl.s_pen_tip]
-            tip_errors.append(float(np.linalg.norm(tip_pos[:2] - traj.targets[step, :2])))
+            xy_error_m = float(np.linalg.norm(tip_pos[:2] - traj.targets[step, :2]))
+            if pen_down:
+                down_ticks += 1
+                tip_errors.append(xy_error_m)
 
-        if render_video and renderer is not None and writer is not None and (step % render_every == 0 or step == n_steps - 1):
-            if is_follow_cam and follow_offset is not None and int(model.cam_mode[cam_id]) == 0:
-                nib_now = data.site_xpos[ctrl.s_pen_tip]
-                follow_target = 0.78 * follow_target + 0.22 * nib_now
-                model.cam_pos[cam_id] = follow_target + follow_offset
+            holding = pacer.needs_hold(step, pen_down, xy_error_m, fn) if pacer else False
+            last_tick = step == n_steps - 1 and not holding
 
-            tex_img = paper_canvas.resize((tex_w, tex_h), Image.Resampling.BILINEAR)
-            arr = np.asarray(tex_img, dtype=np.uint8)
-            model.tex_data[tex_adr : tex_adr + tex_w * tex_h * 3] = arr.reshape(-1)
-            mujoco.mjr_uploadTexture(model, renderer._mjr_context, tex_id)
+            if (renderer is not None or live_scene is not None) and (tick % render_every == 0 or last_tick):
+                if paper_texture_dirty:
+                    tex_img = paper_canvas.resize((tex_w, tex_h), Image.Resampling.BILINEAR)
+                    arr = np.asarray(tex_img, dtype=np.uint8)
+                    model.tex_data[tex_adr : tex_adr + tex_w * tex_h * 3] = arr.reshape(-1)
+                    if renderer is not None:
+                        mujoco.mjr_uploadTexture(model, renderer._mjr_context, tex_id)
 
-            renderer.update_scene(data, camera=camera)
-            frame = renderer.render()
-            writer.append_data(frame)
-            final_frame = frame
+                if renderer is not None:
+                    if is_follow_cam and follow_offset is not None and int(model.cam_mode[cam_id]) == 0:
+                        nib_now = data.site_xpos[ctrl.s_pen_tip]
+                        follow_target = 0.78 * follow_target + 0.22 * nib_now
+                        model.cam_pos[cam_id] = follow_target + follow_offset
 
-            if not mid_saved and step >= mid_step:
-                Image.fromarray(frame).save(os.path.join(out_dir, "preview_mid.png"))
-                mid_saved = True
+                    renderer.update_scene(data, camera=camera)
+                    frame = renderer.render()
+                    if writer is not None:
+                        writer.append_data(frame)
+                        final_frame = frame
+                        if not mid_saved and step >= mid_step:
+                            Image.fromarray(frame).save(os.path.join(out_dir, "preview_mid.png"))
+                            mid_saved = True
+                    if live_view is not None:
+                        live_view.show(frame, live_title)
+
+                if live_scene is not None:
+                    live_scene.show(tex_id if paper_texture_dirty else None)
+                paper_texture_dirty = False
+                if live_display is not None:
+                    remaining = live_start + tick * dt - time.monotonic()
+                    if remaining > 0:
+                        time.sleep(remaining)
+
+            tick += 1
+            if not holding:
+                step += 1
+    except (ValueError, RuntimeError, LiveViewClosed):
+        if sketch is not None and down_contacts_fn:
+            partial_path = os.path.join(out_dir, "partial_ink.png")
+            paper_canvas.resize((tex_w, tex_h), Image.Resampling.LANCZOS).save(partial_path)
+            print(f"Saved unfinished drawing: {partial_path}")
+        raise
+    finally:
+        if writer is not None:
+            writer.close()
+        if renderer is not None:
+            renderer.close()
 
     max_hover_drag_mm = _flush_hover_run(cur_hover_run, max_hover_drag_mm)
 
     if final_frame is not None:
         Image.fromarray(final_frame).save(os.path.join(out_dir, "preview_final.png"))
 
-    if writer is not None:
-        writer.close()
-    if renderer is not None:
-        renderer.close()
-
     ink_img = paper_canvas.resize((tex_w, tex_h), Image.Resampling.LANCZOS)
     ink_path = os.path.join(out_dir, "physical_ink.png")
     ink_img.save(ink_path)
 
     elapsed = time.time() - t0
-    n_down = max(int(np.sum(traj.pen_down)), 1)
-    n_up = max(int(np.sum(~traj.pen_down)), 1)
+    n_down = max(down_ticks, 1)
+    n_up = max(tick - down_ticks, 1)
+    correction_count = pacer.corrections if pacer else 0
+    correction_time = pacer.extra_steps * dt if pacer else 0.0
+    print(f"Stroke pacing: {pacing} | Holds: {correction_count} | Extra time: {correction_time:.3f} s")
     err_arr_mm = np.asarray(tip_errors, dtype=float) * 1000.0 if tip_errors else np.array([0.0])
     mean_err_mm = float(np.mean(err_arr_mm))
     median_err_mm = float(np.median(err_arr_mm))
@@ -671,6 +728,8 @@ def run_pen_simulation(
         print(f"Saved 3D video:  {video_path}")
 
     return {
+        "pacing_holds": correction_count,
+        "pacing_extra_s": correction_time,
         "mean_xy_err_mm": mean_err_mm,
         "median_xy_err_mm": median_err_mm,
         "p95_xy_err_mm": p95_err_mm,
@@ -687,17 +746,21 @@ def run_pen_simulation(
 
 def _build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Run arm-free physical MuJoCo pen handwriting & sketching simulation.")
-    parser.add_argument("--problem", type=str, default="x^2 - 5x + 6 = 0", help="Math equation, integral, geometry, or plot prompt.")
-    parser.add_argument("--ask", type=str, default=None, help="Free-form Turkish/English prompt routed via hybrid PenBrain.")
+    parser.add_argument("--booklet", metavar="FILE", help="UTF-8 question file, one question per nonempty line.")
+    parser.add_argument("--problem", type=str, default=None, help="Math equation, integral, geometry, or plot prompt.")
+    parser.add_argument("--ask", type=str, default=None, help="A question to solve or a subject to sketch.")
     parser.add_argument("--brain", choices=["auto", "llm", "vibe", "offline"], default="auto", help="Cognitive brain backend mode.")
     parser.add_argument("--check-brain", action="store_true", help="Inspect available local/cloud LLM brain backends and exit.")
-    parser.add_argument("--write", type=str, default=None, help="Free-form English/Turkish prose text to write.")
     parser.add_argument("--draw", type=str, default=None, help="Freehand drawing preset name (see --list-drawings).")
     parser.add_argument("--draw-json", type=str, default=None, help="Custom drawing JSON file path or inline JSON string.")
     parser.add_argument("--showcase", action="store_true", help="Run full mixed-page showcase (bilingual text + calculus + sketch).")
     parser.add_argument("--list-drawings", action="store_true", help="List available drawing presets and exit.")
     parser.add_argument("--no-diagram", action="store_true", help="Disable right-column vector diagram in problem mode.")
-    parser.add_argument("--no-video", action="store_true", help="Skip 3D video rendering for fast physics verification.")
+    live_modes = parser.add_mutually_exclusive_group()
+    live_modes.add_argument("--live", action="store_true", help="Watch the selected camera in a 2D window.")
+    live_modes.add_argument("--live-3d", action="store_true", help="Explore the live MuJoCo scene with a mouse-controlled camera.")
+    parser.add_argument("--no-video", action="store_true", help="Skip saving an MP4.")
+    parser.add_argument("--pacing", choices=["adaptive", "fixed"], default="adaptive", help="Pen stroke timing: wait for nib feedback or follow the original schedule.")
     parser.add_argument("--seed", type=int, default=42, help="Random seed for handwriting & posture variation.")
     parser.add_argument("--out-dir", type=str, default=None, help="Output directory for video and PNG artifacts.")
     parser.add_argument(
@@ -739,27 +802,59 @@ def main() -> None:
             print(f"  - {name}")
         return
 
-    run_pen_simulation(
-        problem=args.problem,
-        ask=args.ask,
-        brain_mode=args.brain,
-        write_text=args.write,
-        draw_preset=args.draw,
-        draw_json=args.draw_json,
-        showcase=args.showcase,
-        include_diagram=not args.no_diagram,
-        render_video=not args.no_video,
-        seed=args.seed,
-        out_dir=args.out_dir,
-        out_video=args.out_video,
-        style_mode=args.style,
-        style_temp=args.style_temp,
-        llm_url=args.llm_url,
-        llm_model=args.llm_model,
-        llm_key=args.llm_key,
-        camera=args.camera,
-        paper_style=args.paper_style,
-    )
+    run_pen_cli(args, parser)
+
+
+def run_pen_cli(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
+    tasks = [args.booklet, args.ask, args.problem, args.draw, args.draw_json]
+    if sum(item is not None for item in tasks) + int(args.showcase) > 1:
+        parser.error("Choose one question, booklet, drawing, or showcase.")
+    is_booklet = args.booklet is not None or not (any(t is not None for t in tasks) or args.showcase)
+    if is_booklet:
+        source = Path(args.booklet) if args.booklet is not None else Path(__file__).with_name("questions.txt")
+        try:
+            questions = [line.strip() for line in source.read_text(encoding="utf-8-sig").splitlines() if line.strip()]
+        except (OSError, UnicodeError) as exc:
+            parser.error(str(exc))
+        if not questions:
+            parser.error("The booklet contains no questions.")
+        if len(questions) > 1 and args.out_video and Path(args.out_video).name != args.out_video:
+            parser.error("For a booklet, use a video filename and choose the directory with --out-dir.")
+    else:
+        questions = [args.ask if args.ask is not None else args.problem]
+
+    live_view = LivePenView() if args.live else None
+    live_scene = LivePenScene() if args.live_3d else None
+    try:
+        for number, question in enumerate(questions, start=1):
+            directory = args.out_dir
+            if is_booklet:
+                root = Path(directory) if directory else Path(__file__).parent / "runs" / source.stem
+                directory = str(root / f"page_{number:03d}")
+            elif question and directory is None:
+                directory = str(Path(__file__).parent / "runs" / ("question_" + _slugify_task(question)))
+            try:
+                run_pen_simulation(
+                    problem=question, ask=args.ask, brain_mode=args.brain, draw_preset=args.draw,
+                    draw_json=args.draw_json, showcase=args.showcase, include_diagram=not args.no_diagram,
+                    render_video=not args.no_video, seed=args.seed, out_dir=directory,
+                    out_video=args.out_video, style_mode=args.style, style_temp=args.style_temp,
+                    llm_url=args.llm_url, llm_model=args.llm_model, llm_key=args.llm_key,
+                    camera=args.camera or "reader_cam", paper_style=args.paper_style, pacing=args.pacing,
+                    page_number=number, page_count=len(questions), live_view=live_view, live_scene=live_scene,
+                )
+            except (ValueError, RuntimeError) as exc:
+                parser.exit(1, f"Page {number} failed: {exc}\n")
+        active_view = live_scene if live_scene is not None else live_view
+        if active_view is not None:
+            active_view.wait_until_closed()
+    except LiveViewClosed:
+        print("Live viewer closed. Simulation stopped.")
+    finally:
+        if live_view is not None:
+            live_view.close()
+        if live_scene is not None:
+            live_scene.close()
 
 
 if __name__ == "__main__":

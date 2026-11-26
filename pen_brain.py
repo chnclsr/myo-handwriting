@@ -18,6 +18,7 @@ import numpy as np
 import requests
 
 from math_composer import DiagramSpec, parse_latex_math
+from pen_art import PenPath, parse_pen_paths
 from problem_solver import (
     SolutionPlan,
     _clean_latex_str,
@@ -40,6 +41,13 @@ class LLMConfig:
 
 
 @dataclass
+class PenSketch:
+    config: LLMConfig
+    paths: list[PenPath]
+    completed_passes: int = 1
+
+
+@dataclass
 class PenPagePlan:
     """Unified cognitive output driving solving, writing, drawing, or mixed pages."""
 
@@ -54,6 +62,7 @@ class PenPagePlan:
     drawing_preset: str | None = None
     brain_source: str = "offline"
     verification_notes: list[str] = field(default_factory=list)
+    sketch: PenSketch | None = None
 
 
 _PRESET_KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
@@ -110,6 +119,67 @@ CRITICAL RULES:
 3. Whenever the prompt asks to solve, differentiate, integrate, plot a function, or solve geometry:
    - Set sympy_verify with kind != "none" and canonical ASCII problem starting with the exact prefix when applicable ('plot ...' for plots, 'd/dx ...' for derivatives, 'int_a^b ... dx' for integrals, 'triangle a=... b=...' for triangles).
    - ALWAYS set drawing_spec=null and drawing_preset=null when sympy_verify.kind != "none" because SymPy automatically renders the exact mathematical curve/diagram!"""
+
+
+_QUESTION_PROMPT = """Write the worked solution a good teacher would leave on a whiteboard.
+The user message is the question printed above the solution. Write in the question's
+language and at the level suggested by the question.
+
+Look for the clearest short method before writing. When a fixed number of items belong
+to two groups with different unit values, first consider the total if every item had
+the lower value. Each item in the higher-value group increases that total by the same
+amount. Use that reasoning directly if it solves the problem in fewer steps and the
+question leaves the method open. For example, 14 carts have either 2 or 4 wheels and
+there are 40 wheels total. If every cart had 2 wheels, there would be 28. The extra
+12 wheels come in pairs, so there are 6 four-wheel carts and 8 two-wheel carts.
+Explain the baseline and the per-item change in words. For other word problems, look
+for a unit rate, a useful comparison, or a way to work backwards. Use algebra, a proof,
+or a diagram when it makes the argument clearer or the question asks for it.
+
+Return only JSON: {"steps":[{"why":"the fact or insight behind this step","work":"calculation or inference"}],
+"answer":"complete final answer including any units", "drawing_spec":null}.
+Use 2 to 5 steps. Each "why" should be a short, natural sentence about the problem itself,
+like "The two trains cover the distance together, so we add their speeds." Avoid narrating
+actions with lines like "Defines the variables and sets up the equation." Each "work"
+shows the figures, arithmetic, or concrete inference that follows from the sentence.
+Write complete sentences with punctuation. For money and measurements, label the
+quantities so the student can tell what each number means.
+Carry intermediate results forward. When a calculation needs several equations, use
+line breaks instead of making a long chain. For non-numerical questions, connect evidence
+to the conclusion in the same way.
+Check the answer against the question. Show a short numerical or logical check when it
+helps the student. Give the complete answer at the end. Use plain text and simple inline
+math. Leave step numbering to the renderer. Keep the whole solution on one page.
+If a sketch is needed, drawing_spec may contain bounds [0,0,1,1], polylines with points,
+circles with center and radius, and labels with text and pos. If this is dictation, missing
+information, or a question you cannot solve, return {"unsolved":"brief specific reason"}."""
+
+_STANDALONE_DRAWING_PROMPT = """
+This input can also be an explicit request to sketch an object or scene. If so, start a
+three-pass pen drawing. Return JSON with "task_type":"draw" and "paths". For this first
+pass draw only the main visible outlines. Leave interior structure and texture for later.
+For a broadleaf tree, draw a rounded canopy with several distinct lobes and a tapered
+trunk with two visible sides. Join the base of the canopy to the trunk and leave room
+for branches inside the crown and roots below.
+For a question that needs a worked solution, including a request for a mathematical plot,
+use the worked solution format.
+"""
+
+_PEN_COMMANDS = """
+You control a pen on a 100 by 100 drawing area. Origin is top left, y increases down.
+"paths" is an array of strokes. Each stroke starts with ["M",x,y] (lift and move), then
+one or more ["L",x,y] (line), ["Q",cx,cy,x,y] (quadratic Bezier), or
+["C",cx1,cy1,cx2,cy2,x,y] (cubic Bezier). End optionally with ["Z"] to close the shape.
+For example {"paths":[[["M",20,45],["C",20,22,80,22,80,45],["L",80,60]]]}.
+Use 1 to 14 strokes per pass, at most 34 commands per stroke. For an organic subject,
+use smooth curves that enclose visible volume. Keep coordinates in 3..97.
+"""
+
+_DRAWING_CONTINUATION_PROMPT = """
+Output a compact JSON object {"paths":[...]} with two to four new short strokes.
+A stroke starts ["M",x,y], followed by ["Q",cx,cy,x,y] or ["L",x,y].
+Coordinates are 0–100. The y axis increases down.
+"""
 
 
 def find_vibe_executable() -> str | None:
@@ -287,7 +357,7 @@ def format_brain_status(
     if active:
         lines.append(f"Active LLM backend: {active.provider_name} | model={active.model} | url={active.api_url}")
     else:
-        lines.append("Active LLM backend: none (using upgraded SymPy + Turkish/English offline brain)")
+        lines.append("Active LLM backend: none (question pages require a model)")
         lines.append(
             "To enable arbitrary LLM reasoning/drawing, install Vibe CLI, start Ollama/LM Studio, or set OPENAI_API_KEY / GEMINI_API_KEY / PEN_LLM_URL."
         )
@@ -675,7 +745,7 @@ class PenBrain:
             brain_source="offline-write",
         )
 
-    def _call_vibe(self, cfg: LLMConfig, prompt: str) -> dict:
+    def _call_vibe(self, cfg: LLMConfig, prompt: str, system_prompt: str = _BRAIN_SYSTEM_PROMPT) -> dict:
         """Invoke headless Mistral Vibe CLI hidden with temp system/user prompt files."""
         sys_path: str | None = None
         usr_path: str | None = None
@@ -683,7 +753,7 @@ class PenBrain:
             with tempfile.NamedTemporaryFile(
                 mode="w", suffix="_sys.txt", encoding="utf-8", delete=False
             ) as sf:
-                sf.write(_BRAIN_SYSTEM_PROMPT)
+                sf.write(system_prompt)
                 sys_path = sf.name
             with tempfile.NamedTemporaryFile(
                 mode="w", suffix="_usr.txt", encoding="utf-8", delete=False
@@ -703,6 +773,8 @@ class PenBrain:
                 cfg.model,
                 "--max-turns",
                 "1",
+                "--enabled-tools",
+                "no_tools",  # This backend returns commands as JSON for the simulator to execute.
                 "--output",
                 "text",
                 "--time-limit",
@@ -727,20 +799,22 @@ class PenBrain:
 
         combined = "\n".join(part for part in (proc.stdout, proc.stderr) if part).strip()
         if proc.returncode != 0 and "{" not in proc.stdout:
+            if proc.returncode == 3 and "deadline" in combined.lower():
+                raise TimeoutError("Vibe reached its response deadline.")
             raise RuntimeError(f"Vibe CLI failed (rc={proc.returncode}): {combined[-400:]}")
         try:
             return _extract_json_object(proc.stdout)
         except ValueError:
             return _extract_json_object(combined)
 
-    def _call_http(self, cfg: LLMConfig, prompt: str) -> dict:
+    def _call_http(self, cfg: LLMConfig, prompt: str, system_prompt: str = _BRAIN_SYSTEM_PROMPT) -> dict:
         headers = {"Content-Type": "application/json"}
         if cfg.api_key:
             headers["Authorization"] = f"Bearer {cfg.api_key}"
         payload = {
             "model": cfg.model,
             "messages": [
-                {"role": "system", "content": _BRAIN_SYSTEM_PROMPT},
+                {"role": "system", "content": system_prompt},
                 {"role": "user", "content": prompt},
             ],
             "temperature": 0.2,
@@ -750,10 +824,10 @@ class PenBrain:
         content = resp.json()["choices"][0]["message"]["content"]
         return _extract_json_object(content)
 
-    def _call_llm(self, cfg: LLMConfig, prompt: str) -> dict:
+    def _call_llm(self, cfg: LLMConfig, prompt: str, system_prompt: str = _BRAIN_SYSTEM_PROMPT) -> dict:
         if cfg.backend == "vibe":
-            return self._call_vibe(cfg, prompt)
-        return self._call_http(cfg, prompt)
+            return self._call_vibe(cfg, prompt, system_prompt)
+        return self._call_http(cfg, prompt, system_prompt)
 
     def _verify_and_ground_plan(
         self,
@@ -869,6 +943,110 @@ class PenBrain:
             brain_source=f"llm:{cfg.provider_name}({cfg.model})+sympy",
             verification_notes=notes,
         )
+
+    def solve_question(
+        self, question: str, include_diagram: bool = True, *, allow_drawing: bool = False
+    ) -> PenPagePlan:
+        """Plan a worked solution or, for an explicit CLI request, a standalone sketch."""
+        if not question.strip():
+            raise ValueError("The question is empty.")
+        if self.mode == "offline":
+            raise ValueError("Question pages need a language model. Select auto, llm, or vibe.")
+        cfg = discover_llm_config(self.llm_url, self.llm_model, self.llm_key,
+                                  prefer_backend="vibe" if self.mode == "vibe" else None)
+        if cfg is None:
+            raise RuntimeError("No question-solving model found. Use --check-brain or configure --llm-url and --llm-model.")
+        instructions = _QUESTION_PROMPT
+        if not include_diagram:
+            instructions += " For worked solutions, omit optional diagrams."
+        if allow_drawing:
+            instructions += _STANDALONE_DRAWING_PROMPT + _PEN_COMMANDS
+            prompt = f"Solve a question step by step or sketch the requested subject.\n\nInput:\n{question}"
+        else:
+            prompt = f"Choose the shortest clear method and show why it works.\n\nQuestion:\n{question}"
+        source = f"{cfg.provider_name}/{cfg.model}"
+        for attempt in range(2):
+            try:
+                reply = self._call_llm(cfg, prompt, instructions)
+                if allow_drawing and reply.get("task_type") == "draw":
+                    paths = parse_pen_paths(reply.get("paths"))
+                    if not paths:
+                        raise ValueError("The first drawing pass needs a visible outline.")
+                    return PenPagePlan(
+                        task_type="draw", header_text=question, paper_style="whiteboard",
+                        sketch=PenSketch(cfg, paths), brain_source=source,
+                    )
+                if isinstance(reply.get("unsolved"), str) and reply["unsolved"].strip():
+                    return PenPagePlan(
+                        task_type="unsolved", header_text=question, paper_style="booklet",
+                        text_blocks=[reply["unsolved"].strip()], brain_source=source,
+                    )
+                steps, answer = reply.get("steps"), reply.get("answer")
+                if not isinstance(steps, list) or not 2 <= len(steps) <= 5:
+                    raise ValueError("Expected 2 to 5 solution steps in order.")
+                if not isinstance(answer, str) or not answer.strip():
+                    raise ValueError("Expected a final answer.")
+                answer = " ".join(answer.split())
+                worked_steps = []
+                seen_work = set()
+                for number, step in enumerate(steps, start=1):
+                    if not isinstance(step, dict):
+                        raise ValueError(f"Step {number} must be an object with why and work fields.")
+                    why, work = step.get("why"), step.get("work")
+                    if not isinstance(why, str) or not why.strip() or not isinstance(work, str) or not work.strip():
+                        raise ValueError(f"Step {number} needs both a reason and the calculation or inference.")
+                    why = " ".join(why.split())
+                    work_lines = [" ".join(line.split()) for line in work.splitlines() if line.strip()]
+                    work_key = " ".join(work_lines).rstrip(".").casefold()
+                    if work_key == why.rstrip(".").casefold() or work_key in seen_work:
+                        raise ValueError(f"Step {number} needs distinct working that follows its reason.")
+                    seen_work.add(work_key)
+                    worked_steps.append("\n".join([f"{number}. {why}", *(f"   {line}" for line in work_lines)]))
+                return PenPagePlan(
+                    task_type="solve", header_text=question, paper_style="booklet",
+                    text_blocks=[*worked_steps, f"\n{answer}"],
+                    drawing_spec=_sanitize_drawing_spec(reply.get("drawing_spec")) if include_diagram else None,
+                    brain_source=source,
+                )
+            except (requests.RequestException, subprocess.SubprocessError, OSError) as exc:
+                raise RuntimeError(f"Question model {cfg.provider_name}/{cfg.model} failed: {exc}") from exc
+            except (ValueError, KeyError, IndexError, TypeError) as exc:
+                if attempt:
+                    raise ValueError(f"Invalid board plan: {exc}") from exc
+                instructions += f" Return the required JSON object. Previous format error: {exc}"
+
+    def continue_sketch(self, question: str, sketch: PenSketch, ink_map: str) -> list[PenPath]:
+        """Ask the model for a new drawing pass after observing measured ink."""
+        stage = (
+            "Add the main interior lines. For a tree, add curved branches."
+            if sketch.completed_passes == 1 else "Add a few small finishing details in the empty areas."
+        )
+        endpoints = []
+        for path in sketch.paths[-6:]:
+            end = path[-1] if path[-1][0] != "Z" else path[0]
+            endpoints.append([path[0][-2:], end[-2:]])
+        prompt = (
+            f"Continue this sketch: {question}. {stage} "
+            f"Earlier stroke endpoints: {json.dumps(endpoints, separators=(',', ':'))}. "
+            f"Measured ink, x spans by y band: {ink_map}."
+        )
+        for attempt in range(2):
+            try:
+                reply = self._call_llm(sketch.config, prompt, _DRAWING_CONTINUATION_PROMPT)
+                paths = parse_pen_paths(reply.get("paths"))
+                if not paths and sketch.completed_passes == 1:
+                    raise ValueError("The second pass needs at least one structural stroke.")
+                return paths
+            except (TimeoutError, subprocess.TimeoutExpired, requests.Timeout) as exc:
+                if attempt:
+                    raise RuntimeError(f"Drawing pass {sketch.completed_passes + 1} timed out twice.") from exc
+                prompt += "\nKeep this pass to a few short, distinct paths."
+            except (requests.RequestException, subprocess.SubprocessError, OSError) as exc:
+                raise RuntimeError(f"Drawing model failed during pass {sketch.completed_passes + 1}: {exc}") from exc
+            except (ValueError, KeyError, IndexError, TypeError) as exc:
+                if attempt:
+                    raise ValueError(f"Invalid drawing pass {sketch.completed_passes + 1}: {exc}") from exc
+                prompt += f"\nCorrect the previous format problem: {exc}"
 
     def plan(self, prompt: str, include_diagram: bool = True) -> PenPagePlan:
         """Plan an autonomous pen page from any natural-language prompt."""

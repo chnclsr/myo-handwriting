@@ -1,0 +1,2 @@
+A jar contains 4 red and 6 blue marbles. If you draw two without replacement, what is the probability that both are red?
+Two cyclists leave the same point in opposite directions at 12 and 18 km/h. How long until they are 45 km apart?

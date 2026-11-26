@@ -420,17 +420,21 @@ def run_simulation(
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run physical MuJoCo handwriting, writing, and sketching simulation.")
     parser.add_argument("--mode", choices=["pen", "arm"], default="pen", help="Simulation mode: arm-free pen (default) or legacy MyoArm.")
-    parser.add_argument("--problem", type=str, default="x^2 - 5x + 6 = 0", help="Math equation, integral, geometry, or plot prompt.")
-    parser.add_argument("--ask", type=str, default=None, help="Free-form Turkish/English prompt routed via hybrid PenBrain (pen mode).")
+    parser.add_argument("--booklet", metavar="FILE", help="UTF-8 question file, one question per nonempty line (pen mode).")
+    parser.add_argument("--problem", type=str, default=None, help="Math equation, integral, geometry, or plot prompt.")
+    parser.add_argument("--ask", type=str, default=None, help="A question to solve or a subject to sketch (pen mode).")
     parser.add_argument("--brain", choices=["auto", "llm", "vibe", "offline"], default="auto", help="Cognitive brain mode (pen mode).")
     parser.add_argument("--check-brain", action="store_true", help="Inspect available local/cloud LLM brain backends and exit.")
-    parser.add_argument("--write", type=str, default=None, help="Free-form English/Turkish prose text to write (pen mode).")
     parser.add_argument("--draw", type=str, default=None, help="Freehand drawing preset name (pen mode).")
     parser.add_argument("--draw-json", type=str, default=None, help="Custom drawing JSON path or inline JSON string (pen mode).")
     parser.add_argument("--showcase", action="store_true", help="Run full mixed-page showcase (pen mode).")
     parser.add_argument("--list-drawings", action="store_true", help="List available drawing presets and exit.")
     parser.add_argument("--no-diagram", action="store_true", help="Disable right-column vector diagram.")
-    parser.add_argument("--no-video", action="store_true", help="Skip 3D video rendering for fast physics verification.")
+    live_modes = parser.add_mutually_exclusive_group()
+    live_modes.add_argument("--live", action="store_true", help="Watch the selected camera in a 2D window (pen mode).")
+    live_modes.add_argument("--live-3d", action="store_true", help="Explore the live MuJoCo scene with a mouse-controlled camera (pen mode).")
+    parser.add_argument("--no-video", action="store_true", help="Skip saving an MP4.")
+    parser.add_argument("--pacing", choices=["adaptive", "fixed"], default="adaptive", help="Pen stroke timing: wait for nib feedback or follow the original schedule.")
     parser.add_argument("--seed", type=int, default=42, help="Random seed for handwriting style variation.")
     parser.add_argument("--out-dir", type=str, default=None, help="Output directory for artifacts.")
     parser.add_argument(
@@ -469,35 +473,16 @@ def main() -> None:
         return
 
     if args.mode == "pen":
-        from run_pen import run_pen_simulation
+        from run_pen import run_pen_cli
 
-        cam = args.camera if args.camera is not None else "reader_cam"
-        run_pen_simulation(
-            problem=args.problem,
-            ask=args.ask,
-            brain_mode=args.brain,
-            write_text=args.write,
-            draw_preset=args.draw,
-            draw_json=args.draw_json,
-            showcase=args.showcase,
-            include_diagram=not args.no_diagram,
-            render_video=not args.no_video,
-            seed=args.seed,
-            out_dir=args.out_dir,
-            out_video=args.out_video,
-            style_mode=args.style,
-            style_temp=args.style_temp,
-            llm_url=args.llm_url,
-            llm_model=args.llm_model,
-            llm_key=args.llm_key,
-            camera=cam,
-            paper_style=args.paper_style,
-        )
+        run_pen_cli(args, parser)
         return
 
+    if args.booklet is not None or args.ask is not None or args.live or args.live_3d:
+        parser.error("Question booklets and the live viewer use --mode pen.")
     cam = args.camera if args.camera is not None else "top_cam"
     run_simulation(
-        problem=args.problem,
+        problem=args.problem or "x^2 - 5x + 6 = 0",
         include_diagram=not args.no_diagram,
         render_video=not args.no_video,
         seed=args.seed,

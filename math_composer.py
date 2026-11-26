@@ -810,6 +810,7 @@ class PageComposer:
         self,
         all_strokes: list[tuple[WorldStroke, float]],
         start_hover_z: float = 0.004,
+        from_hover: np.ndarray | None = None,
     ) -> TimedTrajectory:
         """Assemble world XY strokes and thinking pauses into a 500 Hz continuous 3D trajectory."""
         px, py, pz = self.paper_pos
@@ -829,6 +830,11 @@ class PageComposer:
 
         first_xy = valid_strokes[0][0].points_xy[0]
         cur_pos = np.array([first_xy[0], first_xy[1], pz + start_hover_z], dtype=float)
+        if from_hover is not None:
+            tr_p, tr_d, tr_f = plan_air_travel(from_hover, cur_pos, self.dt, pz)
+            pts_chunks.append(tr_p)
+            down_chunks.append(tr_d)
+            force_chunks.append(tr_f)
         n_start = int(round(0.10 / self.dt))
         pts_chunks.append(np.tile(cur_pos, (n_start, 1)))
         down_chunks.append(np.zeros(n_start, dtype=bool))
@@ -1192,6 +1198,7 @@ class PageComposer:
         strokes: list[WorldStroke],
         start_hover_z: float = 0.004,
         section_pause_s: float = 0.12,
+        from_hover: np.ndarray | None = None,
     ) -> TimedTrajectory:
         """Emit freehand drawing strokes into a smooth 500 Hz 3D trajectory."""
         all_strokes: list[tuple[WorldStroke, float]] = []
@@ -1205,7 +1212,7 @@ class PageComposer:
                     pause = section_pause_s
             all_strokes.append((ws, pause))
             prev_end = ws.points_xy[-1]
-        return self.compose_strokes(all_strokes, start_hover_z=start_hover_z)
+        return self.compose_strokes(all_strokes, start_hover_z=start_hover_z, from_hover=from_hover)
 
     def compose_mixed_page(
         self,

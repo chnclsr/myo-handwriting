@@ -91,13 +91,13 @@ def build_joint_metric_weights(model: mujoco.MjModel, act_jnts: list[int]) -> np
 
 
 ERGONOMIC_JOINT_TARGETS: dict[str, float] = {
-    "elv_angle_r": 0.85,
-    "shoulder_elv_r": 0.72,
-    "shoulder_rot_r": 0.55,
-    "elbow_flexion_r": 1.50,
-    "pro_sup_r": 0.90,
-    "deviation_r": 0.05,
-    "flexion_r": 0.05,
+    "elv_angle_r": 1.15,
+    "shoulder_elv_r": 0.62,
+    "shoulder_rot_r": -0.20,
+    "elbow_flexion_r": 1.15,
+    "pro_sup_r": 1.15,
+    "deviation_r": -0.10,
+    "flexion_r": -0.15,
     "cmc_flexion": -0.55,
     "cmc_abduction": 0.08,
     "mp_flexion_r": 0.32,
@@ -110,14 +110,14 @@ ERGONOMIC_JOINT_TARGETS: dict[str, float] = {
     "mcp3_abduction_r": 0.05,
     "pm3_flexion_r": 0.90,
     "md3_flexion": 0.50,
-    "mcp4_flexion_r": 1.30,
+    "mcp4_flexion_r": 1.35,
     "mcp4_abduction_r": 0.00,
-    "pm4_flexion": 1.35,
-    "md4_flexion_r": 1.00,
-    "mcp5_flexion_r": 1.40,
+    "pm4_flexion": 1.40,
+    "md4_flexion_r": 1.10,
+    "mcp5_flexion_r": 1.45,
     "mcp5_abduction_r": 0.00,
-    "pm5_flexion_r": 1.40,
-    "md5_flexion_r": 1.05,
+    "pm5_flexion_r": 1.45,
+    "md5_flexion_r": 1.15,
 }
 
 
@@ -171,7 +171,7 @@ def find_writing_posture(
     # Anchor initial homotopy at the guess hand pose so IK never bifurcates on target offsets
     p_anchor = data.site_xpos[s_middle] - pen_rot @ np.asarray(PEN_GRIP_LOCAL["middle_tip"], dtype=float)
 
-    W_inv = build_joint_metric_weights(model, act_jnts)
+    W_inv = np.ones(len(act_jnts), dtype=float)
     j_lo = np.array([model.jnt_range[ji, 0] for ji in act_jnts], dtype=float)
     j_hi = np.array([model.jnt_range[ji, 1] for ji in act_jnts], dtype=float)
 
@@ -186,7 +186,7 @@ def find_writing_posture(
     def solve_target(tip_wp: np.ndarray, n_iter: int, lam_min: float, tol: float, use_wrist: bool = True) -> None:
         q[pen_qadr : pen_qadr + 3] = tip_wp
         data.qpos[:] = q
-        wr_des = np.array([tip_wp[0] + 0.080, tip_wp[1] - 0.088, tip_wp[2] + 0.054], dtype=float)
+        wr_des = np.array([tip_wp[0] - 0.0587, tip_wp[1] - 0.1254, tip_wp[2] + 0.0433], dtype=float)
         for _ in range(n_iter):
             mujoco.mj_forward(model, data)
             max_gap = max(float(np.linalg.norm(data.site_xpos[sg] - data.site_xpos[s])) for s, sg in site_pairs)
@@ -363,7 +363,7 @@ class TripodImpedanceController:
 
         q_prev = self.q_ref[self.arm_q_idx].copy()
         qdot_prev = self.qdot_filt.copy()
-        wr_des = np.array([tip_target[0] + 0.080, tip_target[1] - 0.088, self.paper_z + 0.055], dtype=float)
+        wr_des = np.array([tip_target[0] - 0.0587, tip_target[1] - 0.1254, self.paper_z + 0.0445], dtype=float)
         grip_sites = (self.s_thumb, self.s_index, self.s_middle, self.s_web)
 
         for _ in range(3):
