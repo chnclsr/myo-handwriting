@@ -422,7 +422,7 @@ def main() -> None:
     parser.add_argument("--mode", choices=["pen", "arm"], default="pen", help="Simulation mode: arm-free pen (default) or legacy MyoArm.")
     parser.add_argument("--problem", type=str, default="x^2 - 5x + 6 = 0", help="Math equation, integral, geometry, or plot prompt.")
     parser.add_argument("--ask", type=str, default=None, help="Free-form Turkish/English prompt routed via hybrid PenBrain (pen mode).")
-    parser.add_argument("--brain", choices=["auto", "llm", "offline"], default="auto", help="Cognitive brain mode (pen mode).")
+    parser.add_argument("--brain", choices=["auto", "llm", "vibe", "offline"], default="auto", help="Cognitive brain mode (pen mode).")
     parser.add_argument("--check-brain", action="store_true", help="Inspect available local/cloud LLM brain backends and exit.")
     parser.add_argument("--write", type=str, default=None, help="Free-form English/Turkish prose text to write (pen mode).")
     parser.add_argument("--draw", type=str, default=None, help="Freehand drawing preset name (pen mode).")

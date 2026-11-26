@@ -1,8 +1,8 @@
 """Hybrid LLM + SymPy-verified cognitive planner for the autonomous physical pen.
 
-Supports local OpenAI-compatible servers (Ollama / LM Studio), env-configured cloud
-APIs (OpenAI / Gemini), and intelligent Turkish/English offline routing backed by
-SymPy verification.
+Supports Mistral Vibe CLI (auto-discovered, e.g. mistral-medium-3.5), local
+OpenAI-compatible servers (Ollama / LM Studio), env-configured cloud APIs
+(OpenAI / Gemini), and Turkish/English offline routing backed by SymPy verification.
 """
 
 from __future__ import annotations
@@ -11,6 +11,9 @@ from dataclasses import dataclass, field
 import json
 import os
 import re
+import shutil
+import subprocess
+import tempfile
 import numpy as np
 import requests
 
@@ -26,12 +29,14 @@ from problem_solver import (
 
 @dataclass
 class LLMConfig:
-    """Resolved OpenAI-compatible chat completions endpoint configuration."""
+    """Resolved LLM backend configuration (Vibe CLI or OpenAI-compatible HTTP endpoint)."""
 
     api_url: str
     model: str
     api_key: str | None = None
     provider_name: str = "custom"
+    backend: str = "http"  # "vibe" | "http"
+    executable: str | None = None
 
 
 @dataclass
@@ -62,13 +67,14 @@ _PRESET_KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
 )
 
 _PREFERRED_LOCAL_PREFIXES = ("qwen", "llama", "mistral", "gemma", "deepseek", "phi")
+_DEFAULT_VIBE_MODEL = "mistral-medium-3.5"
 
-_BRAIN_SYSTEM_PROMPT = """You are the cognitive brain of an autonomous physical fountain/ballpoint pen writing on a landscape A4 sheet in MuJoCo.
-Given ANY user prompt (Turkish or English), decide what the pen should do on paper and respond ONLY with a valid JSON object (no markdown commentary outside JSON).
+_BRAIN_SYSTEM_PROMPT = """You are the cognitive brain of an autonomous physical pen writing on a landscape A4 sheet in MuJoCo.
+Given ANY user prompt (Turkish or English), decide what the pen should do on paper and reply ONLY with ONE valid JSON object (no markdown prose outside the JSON).
 
 Allowed task_type values:
 - "solve": mathematical equation, derivative, integral, geometry, or function plot (compact left-column LaTeX steps + optional diagram).
-- "write": free-form prose, notes, explanations, short answers, poems, or Turkish/English writing (keep under ~240 characters so handwriting fits neatly on A4).
+- "write": free-form prose, notes, explanations, short answers, poems, or Turkish/English writing (keep total text under ~240 characters across 1-4 concise lines so handwriting fits neatly on A4).
 - "draw": freehand vector illustration/sketch using drawing_spec.
 - "mixed": title + short note + math derivation and/or drawing_spec.
 
@@ -100,8 +106,23 @@ JSON Schema:
 
 CRITICAL RULES:
 1. Never use unsupported LaTeX macros (avoid \\in, \\mathbb, \\begin, \\cdot inside prose, or |bars| — write abs(x) instead of |x|, and D: [-1, 1] instead of x \\in [-1, 1]).
-2. When drawing ANY custom object (cat, rocket, tree, circuit, person, star, car, diagram), build a rich, recognizable vector drawing_spec inside bounds [0, 0, 1, 1] using 8-30 clean strokes (circles, arcs, polygons, curves, lines, short labels).
-3. Whenever the prompt asks to solve, differentiate, integrate, plot a function, or solve geometry, populate sympy_verify with kind != "none" and canonical ASCII problem so SymPy verifies your answer and generates the exact mathematical curve."""
+2. When asked to draw ANY arbitrary object (cat, rocket, tree, flower, car, circuit, person, robot, etc.), set task_type="draw" (or "mixed" if text/title also requested), drawing_preset=null, and build a rich, recognizable vector drawing_spec inside bounds [0, 0, 1, 1] using 10-30 clean strokes (circles, arcs, polygons, curves, lines, optional short 1-2 word label).
+3. Whenever the prompt asks to solve, differentiate, integrate, plot a function, or solve geometry:
+   - Set sympy_verify with kind != "none" and canonical ASCII problem starting with the exact prefix when applicable ('plot ...' for plots, 'd/dx ...' for derivatives, 'int_a^b ... dx' for integrals, 'triangle a=... b=...' for triangles).
+   - ALWAYS set drawing_spec=null and drawing_preset=null when sympy_verify.kind != "none" because SymPy automatically renders the exact mathematical curve/diagram!"""
+
+
+def find_vibe_executable() -> str | None:
+    """Locate the Mistral Vibe CLI executable on PATH or under ~/.local/bin."""
+    for name in ("vibe", "vibe.exe"):
+        found = shutil.which(name)
+        if found:
+            return found
+    for cand in ("~/.local/bin/vibe.exe", "~/.local/bin/vibe"):
+        path = os.path.expanduser(cand)
+        if os.path.isfile(path):
+            return path
+    return None
 
 
 def normalize_chat_url(url: str) -> str:
@@ -151,13 +172,26 @@ def _pick_best_model(model_ids: list[str]) -> str | None:
     return model_ids[0]
 
 
+def _make_vibe_config(vibe_exe: str, requested_model: str) -> LLMConfig:
+    vibe_model = requested_model or os.environ.get("PEN_VIBE_MODEL", "").strip() or _DEFAULT_VIBE_MODEL
+    return LLMConfig(
+        api_url="vibe://cli",
+        model=vibe_model,
+        api_key=None,
+        provider_name="vibe",
+        backend="vibe",
+        executable=vibe_exe,
+    )
+
+
 def discover_llm_config(
     llm_url: str | None = None,
     llm_model: str | None = None,
     llm_key: str | None = None,
     timeout_s: float = 0.8,
+    prefer_backend: str | None = None,
 ) -> LLMConfig | None:
-    """Discover the active OpenAI-compatible LLM backend (explicit, local server, or cloud env)."""
+    """Discover the active LLM backend (Vibe CLI, explicit URL, local Ollama/LM Studio, or cloud env)."""
     env_url = os.environ.get("PEN_LLM_URL", "").strip()
     env_model = os.environ.get("PEN_LLM_MODEL", "").strip()
     env_key = os.environ.get("PEN_LLM_API_KEY", "").strip()
@@ -166,7 +200,14 @@ def discover_llm_config(
     requested_model = (llm_model or env_model or "").strip()
     resolved_key = llm_key or env_key or None
 
+    if prefer_backend == "vibe":
+        vibe_exe = find_vibe_executable()
+        return _make_vibe_config(vibe_exe, requested_model) if vibe_exe else None
+
     if explicit_url:
+        if explicit_url.lower() in ("vibe", "vibe://cli"):
+            vibe_exe = find_vibe_executable()
+            return _make_vibe_config(vibe_exe, requested_model) if vibe_exe else None
         chat_url = normalize_chat_url(explicit_url)
         model = requested_model
         if not model:
@@ -176,7 +217,13 @@ def discover_llm_config(
             model=model,
             api_key=resolved_key,
             provider_name="explicit" if llm_url else "env",
+            backend="http",
         )
+
+    # Primary local agentic CLI backend: Mistral Vibe (keyring-backed mistral-medium-3.5)
+    vibe_exe = find_vibe_executable()
+    if vibe_exe:
+        return _make_vibe_config(vibe_exe, requested_model)
 
     # Probe local Ollama and LM Studio servers cleanly with a short timeout
     local_candidates = (
@@ -188,7 +235,7 @@ def discover_llm_config(
         if models:
             chosen = requested_model if requested_model else _pick_best_model(models)
             if chosen:
-                return LLMConfig(api_url=chat_url, model=chosen, api_key=resolved_key, provider_name=pname)
+                return LLMConfig(api_url=chat_url, model=chosen, api_key=resolved_key, provider_name=pname, backend="http")
 
     # Cloud API fallbacks via environment variables
     openai_key = os.environ.get("OPENAI_API_KEY", "").strip()
@@ -199,6 +246,7 @@ def discover_llm_config(
             model=model,
             api_key=openai_key,
             provider_name="openai",
+            backend="http",
         )
 
     gemini_key = os.environ.get("GEMINI_API_KEY", "").strip()
@@ -209,6 +257,7 @@ def discover_llm_config(
             model=model,
             api_key=gemini_key,
             provider_name="gemini",
+            backend="http",
         )
 
     return None
@@ -221,6 +270,11 @@ def format_brain_status(
 ) -> str:
     """Return a diagnostic report of available LLM and SymPy brain backends."""
     lines = ["=== PenBrain Backend Check ==="]
+    vibe_exe = find_vibe_executable()
+    vibe_model = llm_model or os.environ.get("PEN_VIBE_MODEL", "").strip() or _DEFAULT_VIBE_MODEL
+    lines.append(
+        f"- Vibe CLI: {'ONLINE (' + vibe_exe + ', default model=' + vibe_model + ')' if vibe_exe else 'not detected'}"
+    )
     ollama_models = _probe_models("http://127.0.0.1:11434/v1/models", timeout_s=0.8)
     lms_models = _probe_models("http://127.0.0.1:1234/v1/models", timeout_s=0.8)
     lines.append(f"- Ollama (127.0.0.1:11434): {'ONLINE ' + str(ollama_models[:4]) if ollama_models else 'not detected'}")
@@ -234,27 +288,57 @@ def format_brain_status(
         lines.append(f"Active LLM backend: {active.provider_name} | model={active.model} | url={active.api_url}")
     else:
         lines.append("Active LLM backend: none (using upgraded SymPy + Turkish/English offline brain)")
-        lines.append("To enable arbitrary LLM reasoning/drawing, start Ollama or LM Studio, or set OPENAI_API_KEY / GEMINI_API_KEY / PEN_LLM_URL.")
+        lines.append(
+            "To enable arbitrary LLM reasoning/drawing, install Vibe CLI, start Ollama/LM Studio, or set OPENAI_API_KEY / GEMINI_API_KEY / PEN_LLM_URL."
+        )
     return "\n".join(lines)
 
 
 def _extract_json_object(raw_text: str) -> dict:
-    """Parse JSON from a raw or markdown-fenced LLM response."""
+    """Extract the first/best valid JSON object from raw, fenced, or CLI-prefixed text."""
     txt = raw_text.strip()
     if txt.startswith("```"):
         txt = re.sub(r"^```(?:json)?\s*|\s*```$", "", txt, flags=re.DOTALL).strip()
+
     try:
         obj = json.loads(txt)
         if isinstance(obj, dict):
             return obj
     except json.JSONDecodeError:
         pass
-    first = txt.find("{")
-    last = txt.rfind("}")
-    if first != -1 and last > first:
-        obj = json.loads(txt[first : last + 1])
-        if isinstance(obj, dict):
-            return obj
+
+    # Prefer fenced ```json blocks anywhere in the output (e.g. after Vibe keyring/config warnings)
+    for m in re.finditer(r"```(?:json)?\s*(\{.*?\})\s*```", raw_text, flags=re.DOTALL):
+        try:
+            obj = json.loads(m.group(1))
+            if isinstance(obj, dict):
+                return obj
+        except json.JSONDecodeError:
+            continue
+
+    # Robustly scan balanced JSON objects so stray '{...}' in CLI warnings never break parsing
+    decoder = json.JSONDecoder()
+    candidates: list[dict] = []
+    pos = 0
+    while pos < len(txt):
+        idx = txt.find("{", pos)
+        if idx == -1:
+            break
+        try:
+            obj, end = decoder.raw_decode(txt, idx)
+            if isinstance(obj, dict):
+                candidates.append(obj)
+                pos = end
+                continue
+        except json.JSONDecodeError:
+            pass
+        pos = idx + 1
+
+    for cand in candidates:
+        if "task_type" in cand:
+            return cand
+    if candidates:
+        return candidates[-1]
     raise ValueError("LLM response did not contain a valid JSON object.")
 
 
@@ -292,14 +376,34 @@ def _latex_lines_parse_cleanly(lines: list[str]) -> bool:
     return True
 
 
+def _clean_pt2(raw_pt: object) -> list[float] | None:
+    if not isinstance(raw_pt, (list, tuple, np.ndarray)) or len(raw_pt) < 2:
+        return None
+    try:
+        x, y = float(raw_pt[0]), float(raw_pt[1])
+    except (TypeError, ValueError):
+        return None
+    if not (np.isfinite(x) and np.isfinite(y)):
+        return None
+    return [x, y]
+
+
+def _clean_pts_list(raw_pts: object, min_len: int = 2) -> list[list[float]]:
+    if not isinstance(raw_pts, (list, tuple, np.ndarray)):
+        return []
+    out: list[list[float]] = []
+    for p in raw_pts:
+        cp = _clean_pt2(p)
+        if cp is not None:
+            out.append(cp)
+    return out if len(out) >= min_len else []
+
+
 def _sanitize_drawing_spec(raw_spec: object) -> dict | None:
     """Validate and sanitize an LLM-emitted declarative drawing_spec dictionary."""
     if not isinstance(raw_spec, dict):
         return None
-    keys_of_interest = ("lines", "arrows", "polylines", "polygons", "circles", "arcs", "curves", "shaded_regions", "labels")
-    has_geom = any(bool(raw_spec.get(k)) for k in keys_of_interest)
-    if not has_geom:
-        return None
+
     clean: dict[str, object] = {"title": str(raw_spec.get("title", "AI Sketch"))[:60]}
     bounds = raw_spec.get("bounds", [0.0, 0.0, 1.0, 1.0])
     try:
@@ -311,11 +415,174 @@ def _sanitize_drawing_spec(raw_spec: object) -> dict | None:
     except Exception:
         clean["bounds"] = [0.0, 0.0, 1.0, 1.0]
 
-    for k in keys_of_interest:
-        val = raw_spec.get(k)
-        if isinstance(val, list) and val:
-            clean[k] = val
-    return clean
+    def _parse_seg(item: object) -> tuple[list[float], list[float], bool, float] | None:
+        if isinstance(item, dict):
+            p0 = _clean_pt2(item.get("p0"))
+            p1 = _clean_pt2(item.get("p1"))
+            if p0 is None or p1 is None:
+                return None
+            return p0, p1, bool(item.get("arrow", False)), float(item.get("bow", 0.0005))
+        if isinstance(item, (list, tuple)):
+            if len(item) == 4 and not isinstance(item[0], (list, tuple, np.ndarray)):
+                p0 = _clean_pt2(item[:2])
+                p1 = _clean_pt2(item[2:4])
+                if p0 is not None and p1 is not None:
+                    return p0, p1, False, 0.0005
+            elif len(item) >= 2:
+                p0 = _clean_pt2(item[0])
+                p1 = _clean_pt2(item[1])
+                if p0 is not None and p1 is not None:
+                    return p0, p1, False, 0.0005
+        return None
+
+    lines_clean: list[dict] = []
+    for item in raw_spec.get("lines", []) or []:
+        seg = _parse_seg(item)
+        if seg is not None:
+            p0, p1, is_arrow, bow = seg
+            if not np.isfinite(bow):
+                bow = 0.0005
+            lines_clean.append({"p0": p0, "p1": p1, "arrow": is_arrow, "bow": bow})
+    if lines_clean:
+        clean["lines"] = lines_clean
+
+    arrows_clean: list[dict] = []
+    for item in raw_spec.get("arrows", []) or []:
+        seg = _parse_seg(item)
+        if seg is not None:
+            p0, p1, _, _ = seg
+            arrows_clean.append({"p0": p0, "p1": p1})
+    if arrows_clean:
+        clean["arrows"] = arrows_clean
+
+    for key, default_closed, min_pts in (("polylines", False, 2), ("polygons", True, 3)):
+        cleaned_polys: list[dict] = []
+        for item in raw_spec.get(key, []) or []:
+            if isinstance(item, dict):
+                pts = _clean_pts_list(item.get("points"), min_len=min_pts)
+                if pts:
+                    cleaned_polys.append(
+                        {
+                            "points": pts,
+                            "closed": bool(item.get("closed", default_closed)),
+                            "separate_edges": bool(item.get("separate_edges", True)),
+                        }
+                    )
+            else:
+                pts = _clean_pts_list(item, min_len=min_pts)
+                if pts:
+                    cleaned_polys.append({"points": pts, "closed": default_closed, "separate_edges": True})
+        if cleaned_polys:
+            clean[key] = cleaned_polys
+
+    circles_clean: list[dict] = []
+    for item in raw_spec.get("circles", []) or []:
+        try:
+            if isinstance(item, dict):
+                c = _clean_pt2(item.get("center"))
+                r = float(item.get("radius", 0.0))
+                n_pts = max(8, int(item.get("n_pts", 24)))
+            elif isinstance(item, (list, tuple)) and len(item) >= 3:
+                c = _clean_pt2(item[:2])
+                r = float(item[2])
+                n_pts = 24
+            else:
+                c, r, n_pts = None, 0.0, 24
+            if c is not None and np.isfinite(r) and r > 1e-5:
+                circles_clean.append({"center": c, "radius": r, "n_pts": n_pts})
+        except (TypeError, ValueError):
+            continue
+    if circles_clean:
+        clean["circles"] = circles_clean
+
+    arcs_clean: list[dict] = []
+    for item in raw_spec.get("arcs", []) or []:
+        try:
+            if isinstance(item, dict):
+                c = _clean_pt2(item.get("center"))
+                r = float(item.get("radius", 0.0))
+                if c is None or not np.isfinite(r) or r <= 1e-5:
+                    continue
+                if "theta0_deg" in item or "theta1_deg" in item:
+                    t0 = float(item.get("theta0_deg", 0.0))
+                    t1 = float(item.get("theta1_deg", 90.0))
+                    if np.isfinite(t0) and np.isfinite(t1):
+                        arcs_clean.append({"center": c, "radius": r, "theta0_deg": t0, "theta1_deg": t1})
+                else:
+                    t0 = float(item.get("theta0", 0.0))
+                    t1 = float(item.get("theta1", np.pi / 2))
+                    if np.isfinite(t0) and np.isfinite(t1):
+                        arcs_clean.append({"center": c, "radius": r, "theta0": t0, "theta1": t1})
+            elif isinstance(item, (list, tuple)) and len(item) >= 5:
+                c = _clean_pt2(item[:2])
+                r = float(item[2])
+                t0, t1 = float(item[3]), float(item[4])
+                if c is not None and np.isfinite(r) and r > 1e-5 and np.isfinite(t0) and np.isfinite(t1):
+                    arcs_clean.append({"center": c, "radius": r, "theta0": t0, "theta1": t1})
+        except (TypeError, ValueError):
+            continue
+    if arcs_clean:
+        clean["arcs"] = arcs_clean
+
+    curves_clean: list[dict] = []
+    for item in raw_spec.get("curves", []) or []:
+        if isinstance(item, dict):
+            pts = _clean_pts_list(item.get("points"), min_len=2)
+            if pts:
+                cusps = [int(i) for i in (item.get("cusps") or ()) if isinstance(i, (int, float)) and 0 <= int(i) < len(pts)]
+                curves_clean.append({"points": pts, "cusps": cusps})
+        else:
+            pts = _clean_pts_list(item, min_len=2)
+            if pts:
+                curves_clean.append({"points": pts, "cusps": []})
+    if curves_clean:
+        clean["curves"] = curves_clean
+
+    shaded_clean: list[dict] = []
+    for item in raw_spec.get("shaded_regions", []) or []:
+        try:
+            if isinstance(item, dict):
+                poly = _clean_pts_list(item.get("polygon"), min_len=3)
+                ang = float(item.get("angle_deg", 45.0))
+            elif isinstance(item, (list, tuple)) and len(item) >= 1:
+                poly = _clean_pts_list(item[0], min_len=3)
+                ang = float(item[1]) if len(item) > 1 else 45.0
+            else:
+                poly, ang = [], 45.0
+            if poly and np.isfinite(ang):
+                shaded_clean.append({"polygon": poly, "angle_deg": ang})
+        except (TypeError, ValueError):
+            continue
+    if shaded_clean:
+        clean["shaded_regions"] = shaded_clean
+
+    labels_clean: list[dict] = []
+    for item in raw_spec.get("labels", []) or []:
+        try:
+            if isinstance(item, dict):
+                txt = str(item.get("text", "")).strip()
+                pos = _clean_pt2(item.get("pos"))
+                scale_fac = float(item.get("scale", 1.0))
+                align = str(item.get("align", "center"))
+            elif isinstance(item, (list, tuple)) and len(item) >= 3 and isinstance(item[2], str):
+                pos = _clean_pt2(item[:2])
+                txt = item[2].strip()
+                scale_fac, align = 1.0, "center"
+            elif isinstance(item, (list, tuple)) and len(item) >= 3:
+                txt = str(item[0]).strip()
+                pos = _clean_pt2(item[1:3])
+                scale_fac, align = 1.0, "center"
+            else:
+                txt, pos, scale_fac, align = "", None, 1.0, "center"
+            if txt and pos is not None and np.isfinite(scale_fac):
+                labels_clean.append({"text": txt, "pos": pos, "scale": float(np.clip(scale_fac, 0.4, 2.0)), "align": align})
+        except (TypeError, ValueError):
+            continue
+    if labels_clean:
+        clean["labels"] = labels_clean
+
+    geom_keys = ("lines", "arrows", "polylines", "polygons", "circles", "arcs", "curves", "shaded_regions", "labels")
+    return clean if any(k in clean for k in geom_keys) else None
 
 
 def _looks_like_math_prompt(prompt: str) -> bool:
@@ -408,7 +675,65 @@ class PenBrain:
             brain_source="offline-write",
         )
 
-    def _call_llm(self, cfg: LLMConfig, prompt: str) -> dict:
+    def _call_vibe(self, cfg: LLMConfig, prompt: str) -> dict:
+        """Invoke headless Mistral Vibe CLI hidden with temp system/user prompt files."""
+        sys_path: str | None = None
+        usr_path: str | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w", suffix="_sys.txt", encoding="utf-8", delete=False
+            ) as sf:
+                sf.write(_BRAIN_SYSTEM_PROMPT)
+                sys_path = sf.name
+            with tempfile.NamedTemporaryFile(
+                mode="w", suffix="_usr.txt", encoding="utf-8", delete=False
+            ) as uf:
+                uf.write(prompt)
+                usr_path = uf.name
+
+            cmd = [
+                cfg.executable or "vibe",
+                "--system-prompt-file",
+                sys_path,
+                "--prompt-file",
+                usr_path,
+                "--workdir",
+                tempfile.gettempdir(),
+                "--model",
+                cfg.model,
+                "--max-turns",
+                "1",
+                "--output",
+                "text",
+                "--time-limit",
+                str(max(15, int(round(self.timeout_s)))),
+            ]
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=self.timeout_s + 15.0,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        finally:
+            for tmp_p in (sys_path, usr_path):
+                if tmp_p and os.path.exists(tmp_p):
+                    try:
+                        os.unlink(tmp_p)
+                    except OSError:
+                        pass
+
+        combined = "\n".join(part for part in (proc.stdout, proc.stderr) if part).strip()
+        if proc.returncode != 0 and "{" not in proc.stdout:
+            raise RuntimeError(f"Vibe CLI failed (rc={proc.returncode}): {combined[-400:]}")
+        try:
+            return _extract_json_object(proc.stdout)
+        except ValueError:
+            return _extract_json_object(combined)
+
+    def _call_http(self, cfg: LLMConfig, prompt: str) -> dict:
         headers = {"Content-Type": "application/json"}
         if cfg.api_key:
             headers["Authorization"] = f"Bearer {cfg.api_key}"
@@ -425,6 +750,11 @@ class PenBrain:
         content = resp.json()["choices"][0]["message"]["content"]
         return _extract_json_object(content)
 
+    def _call_llm(self, cfg: LLMConfig, prompt: str) -> dict:
+        if cfg.backend == "vibe":
+            return self._call_vibe(cfg, prompt)
+        return self._call_http(cfg, prompt)
+
     def _verify_and_ground_plan(
         self,
         raw_prompt: str,
@@ -437,25 +767,40 @@ class PenBrain:
         if task_type not in ("solve", "write", "draw", "mixed"):
             task_type = "mixed"
 
-        text_blocks = [str(t).strip() for t in data.get("text_blocks", []) if str(t).strip()]
-        raw_latex = [str(ln).strip() for ln in data.get("latex_lines", []) if str(ln).strip()]
+        text_blocks = [str(t).strip() for t in (data.get("text_blocks") or []) if str(t).strip()]
+        raw_latex = [str(ln).strip() for ln in (data.get("latex_lines") or []) if str(ln).strip()]
         clean_latex = [_clean_latex_str(ln) for ln in raw_latex]
 
         heading_text = data.get("heading_text")
         heading_text = str(heading_text).strip() if heading_text else None
-        header_text = str(data.get("header_text") or heading_text or raw_prompt[:60]).strip()
-        paper_style = str(data.get("paper_style") or "").strip().lower()
-
         drawing_spec = _sanitize_drawing_spec(data.get("drawing_spec"))
         drawing_preset = data.get("drawing_preset")
         drawing_preset = str(drawing_preset).strip() if drawing_preset else None
 
+        raw_header = str(data.get("header_text") or "").strip()
+        if raw_header:
+            header_text = raw_header
+        elif heading_text:
+            header_text = heading_text
+        elif drawing_spec is not None and drawing_spec.get("title"):
+            header_text = f"Sketch:  {drawing_spec['title']}"
+        else:
+            header_text = raw_prompt[:60]
+        paper_style = str(data.get("paper_style") or "").strip().lower()
+
         diagram: DiagramSpec | None = None
         sym_info = data.get("sympy_verify")
+        sym_kind = str(sym_info.get("kind", "none")).strip().lower() if isinstance(sym_info, dict) else "none"
         canon_prob: str | None = None
-        if isinstance(sym_info, dict) and str(sym_info.get("kind", "none")).lower() != "none":
+        if sym_kind != "none":
             cand = str(sym_info.get("problem", "")).strip()
             if cand:
+                if sym_kind == "plot" and not re.match(r"^\s*(?:plot|graph|sketch|grafik|[cç]iz)\b", _turkish_lower(cand)):
+                    cand = f"plot {cand}"
+                elif sym_kind == "derivative" and not re.match(r"^\s*(?:d\s*/\s*d[a-zA-Z]|t[uü]rev|diff|deriv)", _turkish_lower(cand)):
+                    cand = f"d/dx ({cand})"
+                elif sym_kind == "integral" and not re.match(r"^\s*(?:\\?int|∫)", _turkish_lower(cand)):
+                    cand = f"int {cand}"
                 canon_prob = cand
         if canon_prob is None and (task_type == "solve" or _looks_like_math_prompt(raw_prompt)):
             canon_prob = raw_prompt
@@ -465,7 +810,13 @@ class PenBrain:
                 sym_plan = solve_math_problem(canon_prob, include_diagram=include_diagram)
                 sym_latex = [st.latex for st in sym_plan.steps]
                 diagram = sym_plan.diagram
-                if not header_text or header_text == raw_prompt[:60]:
+                if diagram is not None and sym_kind in ("plot", "triangle", "integral", "equation", "none"):
+                    # Keep SymPy's exact mathematical graph instead of an approximate LLM hand-sketch
+                    if drawing_spec is not None or drawing_preset is not None:
+                        drawing_spec = None
+                        drawing_preset = None
+                        notes.append("Replaced LLM sketch with exact SymPy diagram")
+                if not raw_header or header_text == raw_prompt[:60]:
                     header_text = sym_plan.question_text
 
                 llm_valid = _latex_lines_parse_cleanly(clean_latex)
@@ -475,9 +826,12 @@ class PenBrain:
                 if not llm_valid:
                     clean_latex = sym_latex
                     notes.append("SymPy supplied verified LaTeX steps (LLM lines missing or unparseable)")
-                elif sym_box and llm_box and sym_box != llm_box:
+                elif sym_box and (llm_box is None or sym_box != llm_box):
                     clean_latex = sym_latex
-                    notes.append(f"SymPy corrected final answer ('{llm_box}' -> '{sym_box}')")
+                    if llm_box is None:
+                        notes.append("SymPy completed full boxed solution steps")
+                    else:
+                        notes.append(f"SymPy corrected final answer ('{llm_box}' -> '{sym_box}')")
                 else:
                     notes.append("SymPy verified steps and grounded exact diagram")
             except Exception as exc:
@@ -521,11 +875,17 @@ class PenBrain:
         if self.mode == "offline":
             return self._offline_plan(prompt, include_diagram=include_diagram)
 
-        cfg = discover_llm_config(llm_url=self.llm_url, llm_model=self.llm_model, llm_key=self.llm_key)
+        prefer = "vibe" if self.mode == "vibe" else None
+        cfg = discover_llm_config(
+            llm_url=self.llm_url,
+            llm_model=self.llm_model,
+            llm_key=self.llm_key,
+            prefer_backend=prefer,
+        )
         if cfg is None:
-            if self.mode == "llm":
+            if self.mode in ("llm", "vibe"):
                 raise RuntimeError(
-                    "LLM mode requested (--brain llm) but no Ollama/LM Studio server or API key was detected."
+                    f"Backend '{self.mode}' requested (--brain {self.mode}) but no matching Vibe CLI, Ollama/LM Studio server, or API key was detected."
                 )
             return self._offline_plan(prompt, include_diagram=include_diagram)
 
@@ -533,7 +893,7 @@ class PenBrain:
             llm_data = self._call_llm(cfg, prompt)
             return self._verify_and_ground_plan(prompt, llm_data, cfg, include_diagram=include_diagram)
         except Exception as exc:
-            if self.mode == "llm":
+            if self.mode in ("llm", "vibe"):
                 raise
             fallback = self._offline_plan(prompt, include_diagram=include_diagram)
             fallback.verification_notes.append(f"LLM fallback triggered ({exc})")

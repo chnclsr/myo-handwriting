@@ -315,8 +315,9 @@ def run_pen_simulation(
         mode_desc = f"Ask ({page_plan.task_type} via {page_plan.brain_source})"
     elif showcase:
         showcase_prob = "int_0^2 x^2 dx" if (not problem or problem == "x^2 - 5x + 6 = 0") else problem
-        if (llm_url and llm_model) or brain_mode == "llm":
-            brain = PenBrain(mode="llm", llm_url=llm_url, llm_model=llm_model, llm_key=llm_key)
+        if (llm_url and llm_model) or brain_mode in ("llm", "vibe"):
+            b_mode = brain_mode if brain_mode in ("llm", "vibe") else "llm"
+            brain = PenBrain(mode=b_mode, llm_url=llm_url, llm_model=llm_model, llm_key=llm_key)
             p_plan = brain.plan(showcase_prob, include_diagram=include_diagram)
             latex_lines = p_plan.latex_lines
             diagram_obj = p_plan.diagram if include_diagram else None
@@ -365,8 +366,9 @@ def run_pen_simulation(
         mode_desc = f"Drawing ({title})"
     else:
         prob_str = problem if (problem and problem.strip()) else "x^2 - 5x + 6 = 0"
-        if (llm_url and llm_model) or brain_mode == "llm":
-            brain = PenBrain(mode="llm", llm_url=llm_url, llm_model=llm_model, llm_key=llm_key)
+        if (llm_url and llm_model) or brain_mode in ("llm", "vibe"):
+            b_mode = brain_mode if brain_mode in ("llm", "vibe") else "llm"
+            brain = PenBrain(mode=b_mode, llm_url=llm_url, llm_model=llm_model, llm_key=llm_key)
             p_plan = brain.plan(prob_str, include_diagram=include_diagram)
             for vnote in p_plan.verification_notes:
                 print(f"Brain note: {vnote}")
@@ -624,7 +626,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Run arm-free physical MuJoCo pen handwriting & sketching simulation.")
     parser.add_argument("--problem", type=str, default="x^2 - 5x + 6 = 0", help="Math equation, integral, geometry, or plot prompt.")
     parser.add_argument("--ask", type=str, default=None, help="Free-form Turkish/English prompt routed via hybrid PenBrain.")
-    parser.add_argument("--brain", choices=["auto", "llm", "offline"], default="auto", help="Cognitive brain backend mode.")
+    parser.add_argument("--brain", choices=["auto", "llm", "vibe", "offline"], default="auto", help="Cognitive brain backend mode.")
     parser.add_argument("--check-brain", action="store_true", help="Inspect available local/cloud LLM brain backends and exit.")
     parser.add_argument("--write", type=str, default=None, help="Free-form English/Turkish prose text to write.")
     parser.add_argument("--draw", type=str, default=None, help="Freehand drawing preset name (see --list-drawings).")
