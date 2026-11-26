@@ -51,24 +51,106 @@ DEMO_PROBLEMS: list[str] = [
 _TRANSFORMS = standard_transformations + (implicit_multiplication_application, convert_xor)
 
 _NAMED_FUNCS = (
+    "arcsinh",
+    "arccosh",
+    "arctanh",
+    "arccoth",
     "arcsin",
     "arccos",
     "arctan",
+    "arccot",
+    "arcsec",
+    "arccsc",
     "sinh",
     "cosh",
     "tanh",
+    "coth",
+    "sech",
+    "csch",
     "sin",
     "cos",
     "tan",
     "cot",
     "sec",
     "csc",
+    "sqrt",
+    "cbrt",
+    "abs",
     "log",
     "ln",
     "exp",
 )
 _FUNC_CMD_RE = re.compile(r"\\(" + "|".join(_NAMED_FUNCS) + r")\b")
-_FUNC_BRACE_RE = re.compile(r"\b(" + "|".join(_NAMED_FUNCS) + r")\{(\([^}]*\))\}")
+
+_OPERNAME_MAP = {
+    "acos": "arccos",
+    "asin": "arcsin",
+    "atan": "arctan",
+    "acot": "arccot",
+    "asec": "arcsec",
+    "acsc": "arccsc",
+    "asinh": "arcsinh",
+    "acosh": "arccosh",
+    "atanh": "arctanh",
+    "acoth": "arccoth",
+}
+
+_MATH_LOCAL_DICT: dict[str, object] = {
+    "arccos": sp.acos,
+    "acos": sp.acos,
+    "arcsin": sp.asin,
+    "asin": sp.asin,
+    "arctan": sp.atan,
+    "atan": sp.atan,
+    "arctg": sp.atan,
+    "arccot": sp.acot,
+    "acot": sp.acot,
+    "arcctg": sp.acot,
+    "arcsec": sp.asec,
+    "asec": sp.asec,
+    "arccsc": sp.acsc,
+    "acsc": sp.acsc,
+    "arccosec": sp.acsc,
+    "arcsinh": sp.asinh,
+    "asinh": sp.asinh,
+    "arccosh": sp.acosh,
+    "acosh": sp.acosh,
+    "arctanh": sp.atanh,
+    "atanh": sp.atanh,
+    "arccoth": sp.acoth,
+    "acoth": sp.acoth,
+    "sin": sp.sin,
+    "cos": sp.cos,
+    "tan": sp.tan,
+    "tg": sp.tan,
+    "cot": sp.cot,
+    "ctg": sp.cot,
+    "sec": sp.sec,
+    "csc": sp.csc,
+    "cosec": sp.csc,
+    "sinh": sp.sinh,
+    "cosh": sp.cosh,
+    "tanh": sp.tanh,
+    "coth": sp.coth,
+    "sech": sp.sech,
+    "csch": sp.csch,
+    "ln": sp.log,
+    "log": sp.log,
+    "log10": lambda v: sp.log(v, 10),
+    "lg": lambda v: sp.log(v, 10),
+    "log2": lambda v: sp.log(v, 2),
+    "exp": sp.exp,
+    "sqrt": sp.sqrt,
+    "cbrt": sp.cbrt,
+    "abs": sp.Abs,
+    "Abs": sp.Abs,
+    "sign": sp.sign,
+    "sgn": sp.sign,
+    "pi": sp.pi,
+    "oo": sp.oo,
+    "inf": sp.oo,
+    "infty": sp.oo,
+}
 
 _PREFIX_COLON_RE = re.compile(
     r"^(?:coz|çöz|cozum|çözüm|solve|hesapla|bul|find|calculate|compute|evaluate|eval|soru|problem)\s*:\s*",
@@ -111,19 +193,80 @@ def _normalize_input(problem_str: str) -> str:
     return s
 
 
+def _unwrap_named_func_braces(txt: str) -> str:
+    """Convert 'arccos{(x^{2})}' into 'arccos(x^{2})' even when inner LaTeX has braces."""
+    pat = re.compile(r"\b(" + "|".join(_NAMED_FUNCS) + r")\{")
+    out: list[str] = []
+    pos = 0
+    while pos < len(txt):
+        m = pat.search(txt, pos)
+        if not m:
+            out.append(txt[pos:])
+            break
+        out.append(txt[pos : m.start()])
+        fn_name = m.group(1)
+        idx = m.end()
+        depth = 1
+        while idx < len(txt) and depth > 0:
+            if txt[idx] == "{":
+                depth += 1
+            elif txt[idx] == "}":
+                depth -= 1
+            idx += 1
+        inner = txt[m.end() : idx - 1] if depth == 0 else txt[m.end() :]
+        if inner.startswith("(") and inner.endswith(")"):
+            out.append(f"{fn_name}{inner}")
+        else:
+            out.append(f"{fn_name}({inner})")
+        pos = idx
+    return "".join(out)
+
+
+def _replace_left_right_abs(txt: str) -> str:
+    """Replace SymPy \\left|{...}\\right| with abs(...) without leaving unsupported '|' glyphs."""
+    out = txt
+    for _ in range(5):
+        m = re.search(r"\\left\|((?:(?!\\left\||\\right\|).)*?)\\right\|", out)
+        if not m:
+            break
+        inner = m.group(1).strip()
+        if inner.startswith("{") and inner.endswith("}"):
+            # Verify outer braces match each other before stripping
+            depth = 0
+            wraps_all = True
+            for i, ch in enumerate(inner):
+                if ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if depth == 0 and i < len(inner) - 1:
+                        wraps_all = False
+                        break
+            if wraps_all and depth == 0:
+                inner = inner[1:-1].strip()
+        out = out[: m.start()] + f"abs({inner})" + out[m.end() :]
+    return out
+
+
 def _clean_latex_str(txt: str) -> str:
     """Sanitize SymPy LaTeX output so every command maps to supported allograph glyphs."""
-    # Convert \sin, \cos, \ln, etc. into plain letters since unknown \cmd renders as a dash
-    txt = _FUNC_CMD_RE.sub(r"\1", txt)
-    txt = re.sub(r"\\operatorname\{([^}]+)\}", r"\1", txt)
+    txt = re.sub(
+        r"\\operatorname\{([^}]+)\}",
+        lambda m: _OPERNAME_MAP.get(m.group(1).strip(), m.group(1).strip()),
+        txt,
+    )
     txt = re.sub(r"\\mathrm\{([^}]+)\}", r"\1", txt)
+    txt = re.sub(r"\\log\b", "ln", txt)
+    txt = _FUNC_CMD_RE.sub(r"\1", txt)
     txt = re.sub(r"\\sqrt\[([^\]]+)\]\{([^}]+)\}", r"(\2)^{1/\1}", txt)
+    txt = _replace_left_right_abs(txt)
     txt = txt.replace(r"\left(", "(").replace(r"\right)", ")")
-    txt = txt.replace(r"\left|", "|").replace(r"\right|", "|")
+    txt = txt.replace(r"\left[", "[").replace(r"\right]", "]")
     txt = txt.replace(r"\cdot", r" \cdot ")
-    txt = _FUNC_BRACE_RE.sub(r"\1\2", txt)
+    txt = _unwrap_named_func_braces(txt)
     txt = re.sub(r"^- ", "-", txt)
     txt = re.sub(r"\s+\)", ")", txt)
+    txt = re.sub(r"\(\s+", "(", txt)
     return txt.strip()
 
 
@@ -134,7 +277,15 @@ def _clean_math_latex(expr: sp.Expr) -> str:
 
 def _fmt_sym(val: sp.Expr) -> str:
     """Format a SymPy scalar/rational/radical cleanly for our LaTeX math AST."""
+    if val is sp.oo:
+        return r"\infty"
+    if val is -sp.oo:
+        return r"-\infty"
     val = sp.simplify(val)
+    if val is sp.oo:
+        return r"\infty"
+    if val is -sp.oo:
+        return r"-\infty"
     if val.is_Integer:
         return str(int(val))
     if val.is_Rational:
@@ -169,12 +320,79 @@ def _format_question_header(problem_str: str, verb: str = "Solve") -> str:
     return f"Problem:  {verb}   {s}"
 
 
+def _convert_latex_fracs(s: str) -> str:
+    """Convert simple \\frac{a}{b} expressions into ((a)/(b)) for SymPy parsing."""
+    out = s
+    for _ in range(5):
+        idx = out.find(r"\frac")
+        if idx == -1:
+            break
+        pos = idx + 5
+        args: list[str] = []
+        ok = True
+        for _arg in range(2):
+            while pos < len(out) and out[pos].isspace():
+                pos += 1
+            if pos >= len(out) or out[pos] != "{":
+                ok = False
+                break
+            depth = 1
+            start = pos + 1
+            pos += 1
+            while pos < len(out) and depth > 0:
+                if out[pos] == "{":
+                    depth += 1
+                elif out[pos] == "}":
+                    depth -= 1
+                pos += 1
+            if depth != 0:
+                ok = False
+                break
+            args.append(out[start : pos - 1])
+        if not ok:
+            break
+        out = out[:idx] + f"(({args[0]})/({args[1]}))" + out[pos:]
+    return out
+
+
+def _preprocess_math_str(expr_str: str) -> str:
+    """Normalize Unicode, LaTeX commands, inverse trig notation, and absolute bars before parsing."""
+    s = expr_str.strip()
+    s = (
+        s.replace("\u2212", "-")
+        .replace("π", " pi ")
+        .replace("·", "*")
+        .replace("×", "*")
+        .replace("÷", "/")
+        .replace("²", "^2")
+        .replace("³", "^3")
+    )
+    s = _convert_latex_fracs(s)
+    s = s.replace(r"\left(", "(").replace(r"\right)", ")")
+    s = s.replace(r"\left[", "(").replace(r"\right]", ")")
+    s = s.replace(r"\left|", "|").replace(r"\right|", "|")
+    s = s.replace(r"\cdot", "*").replace(r"\times", "*")
+    s = re.sub(r"\\operatorname\{([^}]+)\}", r"\1", s)
+    s = re.sub(r"\\sqrt\{([^{}]+)\}", r"sqrt(\1)", s)
+    s = re.sub(r"\\(" + "|".join(_NAMED_FUNCS) + r"|pi|infty)\b", r"\1", s)
+    s = re.sub(
+        r"\b(sin|cos|tan|cot|sec|csc|sinh|cosh|tanh)\s*\^\s*(?:\{\s*-1\s*\}|\(\s*-1\s*\)|-1)\s*\(",
+        r"arc\1(",
+        s,
+        flags=re.IGNORECASE,
+    )
+    s = re.sub(r"\|([^|]+)\|", r"abs(\1)", s)
+    s = s.replace("{", "(").replace("}", ")")
+    return s.strip()
+
+
 def _parse_math_expr(expr_str: str, prefer_euler_e: bool = False) -> sp.Expr:
-    """Parse an ASCII math expression with implicit multiplication and '^' exponentiation."""
-    local_dict: dict[str, object] = {}
+    """Parse an ASCII/LaTeX math expression with full math functions and implicit multiplication."""
+    cleaned = _preprocess_math_str(expr_str)
+    local_dict: dict[str, object] = dict(_MATH_LOCAL_DICT)
     if prefer_euler_e:
         local_dict["e"] = sp.E
-    return parse_expr(expr_str, transformations=_TRANSFORMS, local_dict=local_dict)
+    return parse_expr(cleaned, transformations=_TRANSFORMS, local_dict=local_dict)
 
 
 def _solve_linear_system(raw: str, include_diagram: bool) -> SolutionPlan | None:
@@ -186,7 +404,7 @@ def _solve_linear_system(raw: str, include_diagram: bool) -> SolutionPlan | None
     eq_exprs: list[sp.Expr] = []
     for part in parts:
         lhs_s, rhs_s = part.split("=", 1) if "=" in part else (part, "0")
-        eq_exprs.append(sp.expand(parse_expr(lhs_s, transformations=_TRANSFORMS) - parse_expr(rhs_s, transformations=_TRANSFORMS)))
+        eq_exprs.append(sp.expand(_parse_math_expr(lhs_s) - _parse_math_expr(rhs_s)))
 
     syms = sorted(eq_exprs[0].free_symbols | eq_exprs[1].free_symbols, key=lambda s: s.name)
     if len(syms) != 2:
@@ -287,30 +505,54 @@ def _solve_linear_system(raw: str, include_diagram: bool) -> SolutionPlan | None
 
 
 def _solve_derivative(raw: str, include_diagram: bool) -> SolutionPlan | None:
-    """Differentiate expressions of the form 'd/dx (...)' step by step."""
+    """Differentiate expressions of the form 'd/dx (...)' or 'turev ...' step by step."""
+    low = _turkish_lower(raw)
     m = re.match(r"^\s*d\s*/\s*d([a-zA-Z])\s*(.+)$", raw)
-    if not m:
+    if m:
+        vname, body = m.group(1), m.group(2).strip()
+        disp_raw = raw
+    else:
+        m_tr = re.match(r"^\s*(?:t[uü]revi?|derivative|differentiate|diff)\s*:?\s*(.+)$", low)
+        if not m_tr:
+            return None
+        body = raw[m_tr.start(1) :].strip()
+        lhs_m = re.match(r"^(?:y|[a-zA-Z]\s*\(\s*[a-zA-Z]\s*\))\s*=\s*(.+)$", body)
+        if lhs_m:
+            body = lhs_m.group(1).strip()
+        vname = None
+        disp_raw = f"d/dx ({body})"
+
+    if not body:
         return None
-    vname, body = m.group(1), m.group(2).strip()
-    var = sp.Symbol(vname)
-    expr = sp.expand(_parse_math_expr(body, prefer_euler_e=(vname != "e")))
-    deriv = sp.diff(expr, var)
+    prefer_e = vname != "e"
+    parsed = _parse_math_expr(body, prefer_euler_e=prefer_e)
+    free_syms = sorted(parsed.free_symbols, key=lambda sym: sym.name)
+    if vname is None:
+        var = sp.Symbol("x") if sp.Symbol("x") in free_syms else (free_syms[0] if free_syms else sp.Symbol("x"))
+        vname = var.name
+    else:
+        var = sp.Symbol(vname)
 
-    terms = expr.as_ordered_terms()
-    term_steps: list[str] = []
-    for t in terms:
-        dt = sp.diff(t, var)
-        if dt == 0:
-            term_steps.append(r"\cancel{0}")
-        else:
-            term_steps.append(_fmt_sym(dt))
+    extra_syms = parsed.free_symbols - {var}
+    if extra_syms:
+        raise ValueError(f"Unrecognized symbols in derivative '{body}': {sorted(s.name for s in extra_syms)}")
 
-    steps = [
-        StepAction(latex=rf"f({vname}) = {_clean_math_latex(expr)}", pause_s=0.15),
-        StepAction(latex=rf"f'({vname}) = {' + '.join(term_steps).replace('+ -', '- ')}", pause_s=0.24),
-        StepAction(latex=rf"\boxed{{f'({vname}) = {_clean_math_latex(deriv)}}}", pause_s=0.25),
-    ]
-    return SolutionPlan(question_text=_format_question_header(raw, verb="Find"), steps=steps, diagram=None)
+    expr = sp.expand(parsed) if parsed.is_polynomial(var) else parsed
+    deriv = sp.simplify(sp.diff(expr, var))
+
+    steps = [StepAction(latex=rf"f({vname}) = {_clean_math_latex(expr)}", pause_s=0.15)]
+    if isinstance(expr, sp.Add):
+        terms = expr.as_ordered_terms()
+        term_steps: list[str] = []
+        for t in terms:
+            dt = sp.diff(t, var)
+            if dt == 0:
+                term_steps.append(r"\cancel{0}")
+            else:
+                term_steps.append(_fmt_sym(dt))
+        steps.append(StepAction(latex=rf"f'({vname}) = {' + '.join(term_steps).replace('+ -', '- ')}", pause_s=0.24))
+    steps.append(StepAction(latex=rf"\boxed{{f'({vname}) = {_clean_math_latex(deriv)}}}", pause_s=0.25))
+    return SolutionPlan(question_text=_format_question_header(disp_raw, verb="Find"), steps=steps, diagram=None)
 
 
 def _read_script_token(s: str, pos: int) -> tuple[str, int]:
@@ -713,30 +955,132 @@ def _solve_right_triangle(raw: str, include_diagram: bool) -> SolutionPlan | Non
     )
 
 
-def _solve_function_plot(raw: str, include_diagram: bool) -> SolutionPlan | None:
-    """Analyze intercepts/zeros of a 1D function and build a smooth plot DiagramSpec."""
+def _extract_plot_subject(raw: str) -> str | None:
+    """Extract the mathematical expression from English/Turkish plot requests."""
     low = _turkish_lower(raw)
-    m = re.match(r"^\s*(?:plot|graph|sketch|grafik(?:\s+[cç]iz)?|[cç]iz(?:im)?)\s*:?\s+(.+)$", low)
-    if not m:
-        return None
+    m_pre = re.match(
+        r"^\s*(?:plot|graph|sketch(?:\s+(?:the\s+)?graph(?:\s+of)?)?|grafik(?:\s+[cç]iz)?|[cç]iz(?:im)?)\s*:?\s+(.+)$",
+        low,
+    )
+    if m_pre:
+        return raw[m_pre.start(1) :].strip()
 
-    plot_subject = raw[m.start(1) :].strip()
-    expr_str = plot_subject
-    # Allow optional "y = ..." or "f(x) = ..."
-    lhs_match = re.match(r"^(?:y|[a-zA-Z]\s*\(\s*[a-zA-Z]\s*\))\s*=\s*(.+)$", expr_str)
-    if lhs_match:
-        expr_str = lhs_match.group(1).strip()
-    if not expr_str:
-        return None
+    m_suf = re.match(
+        r"^\s*(.+?)\s+(?:grafi[gğ]ini\s+[cç]iz|grafi[gğ]ini|grafi[gğ]i|grafik|[cç]iz|graph)\s*$",
+        low,
+    )
+    if m_suf:
+        return raw[: m_suf.end(1)].strip()
+    return None
 
-    expr = _parse_math_expr(expr_str, prefer_euler_e=True)
-    free_syms = sorted(expr.free_symbols, key=lambda sym: sym.name)
-    var = sp.Symbol("x") if sp.Symbol("x") in free_syms else (free_syms[0] if free_syms else sp.Symbol("x"))
-    vname = var.name
 
-    has_trig = any(expr.has(fn) for fn in (sp.sin, sp.cos, sp.tan, sp.cot, sp.sec, sp.csc))
-    if has_trig:
+def _compute_plot_domain_info(
+    expr: sp.Expr,
+    var: sp.Symbol,
+) -> tuple[float, float, list[tuple[float, float, bool, bool]], str | None, sp.Set | None, list[tuple[float, float, str]]]:
+    """Determine real domain intervals, plot X-bounds, concise domain/range LaTeX, and boundary dots."""
+    from sympy.calculus.util import continuous_domain, function_range
+
+    dom: sp.Set | None = None
+    try:
+        dom = continuous_domain(expr, var, sp.S.Reals)
+    except Exception:
+        dom = None
+
+    has_basic_trig = any(expr.has(fn) for fn in (sp.sin, sp.cos, sp.tan, sp.cot, sp.sec, sp.csc))
+    has_inv_or_hyp = any(expr.has(fn) for fn in (sp.atan, sp.acot, sp.asinh, sp.atanh))
+
+    domain_note: str | None = None
+    boundary_dots: list[tuple[float, float, str]] = []
+    intervals: list[tuple[float, float, bool, bool]] = []
+
+    if isinstance(dom, sp.Interval):
+        a, b = dom.start, dom.end
+        if a.is_finite and b.is_finite:
+            fa, fb = float(sp.N(a)), float(sp.N(b))
+            span = max(fb - fa, 0.5)
+            xmin = min(-0.35 * span, fa - 0.35 * span)
+            xmax = max(0.35 * span, fb + 0.35 * span)
+            intervals = [(fa, fb, bool(dom.left_open), bool(dom.right_open))]
+            lb = "(" if dom.left_open else "["
+            rb = ")" if dom.right_open else "]"
+            domain_note = rf"D: {lb}{_fmt_sym(a)}, {_fmt_sym(b)}{rb}"
+            try:
+                rng = function_range(expr, var, dom)
+                if isinstance(rng, sp.Interval) and rng.start.is_finite and rng.end.is_finite:
+                    rl = "(" if rng.left_open else "["
+                    rr = ")" if rng.right_open else "]"
+                    domain_note += rf", \; R: {rl}{_fmt_sym(rng.start)}, {_fmt_sym(rng.end)}{rr}"
+            except Exception:
+                pass
+            if not dom.left_open:
+                try:
+                    va = sp.simplify(expr.subs(var, a))
+                    if va.is_real and va.is_number and abs(float(sp.N(va))) > 1e-6:
+                        boundary_dots.append((fa, float(sp.N(va)), _fmt_sym(va)))
+                except Exception:
+                    pass
+            if not dom.right_open:
+                try:
+                    vb = sp.simplify(expr.subs(var, b))
+                    if vb.is_real and vb.is_number and abs(float(sp.N(vb))) > 1e-6:
+                        boundary_dots.append((fb, float(sp.N(vb)), _fmt_sym(vb)))
+                except Exception:
+                    pass
+            return xmin, xmax, intervals, domain_note, dom, boundary_dots
+
+        if a.is_finite and b is sp.oo:
+            fa = float(sp.N(a))
+            xmin = min(-0.5, fa - 0.6)
+            xmax = max(fa + 4.2, 3.5)
+            intervals = [(fa, xmax, bool(dom.left_open), False)]
+            lb = "(" if dom.left_open else "["
+            domain_note = rf"D: {lb}{_fmt_sym(a)}, \infty)"
+            return xmin, xmax, intervals, domain_note, dom, boundary_dots
+
+        if a is -sp.oo and b.is_finite:
+            fb = float(sp.N(b))
+            xmin = min(fb - 4.2, -3.5)
+            xmax = max(0.5, fb + 0.6)
+            intervals = [(xmin, fb, False, bool(dom.right_open))]
+            rb = ")" if dom.right_open else "]"
+            domain_note = rf"D: (-\infty, {_fmt_sym(b)}{rb}"
+            return xmin, xmax, intervals, domain_note, dom, boundary_dots
+
+    if isinstance(dom, sp.Union) and all(isinstance(part, sp.Interval) for part in dom.args):
+        finite_pts = []
+        for part in dom.args:
+            if part.start.is_finite:
+                finite_pts.append(float(sp.N(part.start)))
+            if part.end.is_finite:
+                finite_pts.append(float(sp.N(part.end)))
+        if finite_pts:
+            span = max(max(finite_pts) - min(finite_pts), 2.5)
+            xmin = min(-2.8, min(finite_pts) - 0.65 * span)
+            xmax = max(2.8, max(finite_pts) + 0.65 * span)
+        else:
+            xmin, xmax = -3.2, 3.2
+        for part in dom.args:
+            lo = xmin if not part.start.is_finite else max(xmin, float(sp.N(part.start)))
+            hi = xmax if not part.end.is_finite else min(xmax, float(sp.N(part.end)))
+            if hi > lo + 1e-6:
+                intervals.append((lo, hi, bool(part.left_open) if part.start.is_finite else False, bool(part.right_open) if part.end.is_finite else False))
+        # Highlight discrete excluded poles cleanly (e.g. x != 0 for 1/x)
+        try:
+            comp = sp.S.Reals - dom
+            if isinstance(comp, sp.FiniteSet) and len(comp) <= 2:
+                excl = ", ".join(rf"{var.name} \neq {_fmt_sym(pt)}" for pt in sorted(comp, key=lambda p: float(sp.N(p))))
+                domain_note = excl
+        except Exception:
+            pass
+        if intervals:
+            return xmin, xmax, intervals, domain_note, dom, boundary_dots
+
+    # Unbounded or periodic singularities (sin, cos, tan, polynomials, abs, exp, arctan)
+    if has_basic_trig:
         xmin, xmax = -3.6, 3.6
+    elif has_inv_or_hyp:
+        xmin, xmax = -4.2, 4.2
     else:
         try:
             raw_roots = [r for r in sp.solve(expr, var) if r.is_real and r.is_number]
@@ -748,12 +1092,63 @@ def _solve_function_plot(raw: str, include_diagram: bool) -> SolutionPlan | None
             xmin = min(-0.6, r_nums[0] - 0.45 * span)
             xmax = max(0.6, r_nums[-1] + 0.45 * span)
         else:
-            xmin, xmax = -3.0, 3.0
+            xmin, xmax = -3.2, 3.2
 
-    # Find zeros cleanly within the plot window
+    intervals = [(xmin + 0.02 * (xmax - xmin), xmax - 0.02 * (xmax - xmin), False, False)]
+    return xmin, xmax, intervals, domain_note, dom, boundary_dots
+
+
+def _eval_real_array(f_num: object, xs_arr: np.ndarray) -> np.ndarray:
+    """Evaluate lambdified callable safely over real arrays, mapping complex/NaN values to NaN."""
+    with np.errstate(all="ignore"):
+        raw_vals = np.asarray(f_num(xs_arr))  # type: ignore[operator]
+    raw_vals = np.broadcast_to(raw_vals, xs_arr.shape)
+    if np.iscomplexobj(raw_vals):
+        ok = np.isfinite(raw_vals.real) & np.isfinite(raw_vals.imag) & (np.abs(raw_vals.imag) < 1e-7)
+        out = np.full(xs_arr.shape, np.nan, dtype=float)
+        out[ok] = raw_vals.real[ok]
+        return out
+    out = raw_vals.astype(float, copy=True)
+    out[~np.isfinite(out)] = np.nan
+    return out
+
+
+def _solve_function_plot(raw: str, include_diagram: bool) -> SolutionPlan | None:
+    """Analyze domain, intercepts, and zeros of a 1D function and build a smooth plot DiagramSpec."""
+    plot_subject = _extract_plot_subject(raw)
+    if not plot_subject:
+        return None
+
+    expr_str = plot_subject
+    lhs_match = re.match(r"^(?:y|[a-zA-Z]\s*\(\s*[a-zA-Z]\s*\))\s*=\s*(.+)$", expr_str)
+    if lhs_match:
+        expr_str = lhs_match.group(1).strip()
+    if not expr_str:
+        return None
+
+    expr = _parse_math_expr(expr_str, prefer_euler_e=True)
+    free_syms = sorted(expr.free_symbols, key=lambda sym: sym.name)
+    var = sp.Symbol("x") if sp.Symbol("x") in free_syms else (free_syms[0] if free_syms else sp.Symbol("x"))
+    vname = var.name
+
+    extra_syms = expr.free_symbols - {var}
+    if extra_syms:
+        raise ValueError(f"Unrecognized symbols in plot expression '{expr_str}': {sorted(s.name for s in extra_syms)}")
+
+    xmin, xmax, valid_intervals, domain_note, dom, boundary_dots = _compute_plot_domain_info(expr, var)
+
+    # Find real zeros within the active domain/plot window
     zeros: list[sp.Expr] = []
+    search_set: sp.Set = sp.Interval(xmin, xmax)
+    if dom is not None:
+        try:
+            inter = dom.intersect(sp.Interval(xmin, xmax))
+            if inter is not sp.S.EmptySet:
+                search_set = inter
+        except Exception:
+            pass
     try:
-        ss = sp.solveset(expr, var, sp.Interval(xmin, xmax))
+        ss = sp.solveset(expr, var, search_set)
         if isinstance(ss, sp.FiniteSet):
             zeros = sorted([z for z in ss if z.is_real], key=lambda z: float(sp.N(z)))
     except Exception:
@@ -762,27 +1157,39 @@ def _solve_function_plot(raw: str, include_diagram: bool) -> SolutionPlan | None
         try:
             sols = sp.solve(expr, var)
             zeros = sorted(
-                [z for z in sols if z.is_real and z.is_number and xmin <= float(sp.N(z)) <= xmax],
+                [
+                    z
+                    for z in sols
+                    if z.is_real
+                    and z.is_number
+                    and xmin <= float(sp.N(z)) <= xmax
+                    and (dom is None or bool(dom.contains(z) == True))
+                ],
                 key=lambda z: float(sp.N(z)),
             )
         except Exception:
             zeros = []
 
-    # Compute y-intercept safely
+    # Compute real y-intercept only if 0 belongs to real domain
     y0: sp.Expr | None = None
-    try:
-        cand_y0 = sp.simplify(expr.subs(var, 0))
-        if cand_y0.is_finite is not False and cand_y0 not in (sp.oo, -sp.oo, sp.zoo, sp.nan):
-            y0 = cand_y0
-    except Exception:
-        y0 = None
+    zero_in_dom = dom is None or bool(dom.contains(sp.Integer(0)) == True)
+    if zero_in_dom:
+        try:
+            cand_y0 = sp.simplify(expr.subs(var, 0))
+            if cand_y0.is_real and cand_y0.is_finite is not False and cand_y0 not in (sp.oo, -sp.oo, sp.zoo, sp.nan):
+                y0 = cand_y0
+        except Exception:
+            y0 = None
 
     steps: list[StepAction] = [
         StepAction(latex=rf"f({vname}) = {_clean_math_latex(expr)}", pause_s=0.18, note="Function definition")
     ]
+    if domain_note:
+        steps.append(StepAction(latex=domain_note, pause_s=0.18, note="Real domain"))
+
     if y0 is not None:
         steps.append(StepAction(latex=rf"f(0) = {_fmt_sym(y0)}", pause_s=0.20, note="y-intercept"))
-    else:
+    elif not domain_note:
         steps.append(StepAction(latex=rf"{vname} \neq 0", pause_s=0.20, note="Undefined at origin"))
 
     if len(zeros) == 1:
@@ -790,62 +1197,98 @@ def _solve_function_plot(raw: str, include_diagram: bool) -> SolutionPlan | None
     elif len(zeros) >= 2:
         roots_str = r", \; ".join(rf"{vname}_{i + 1} = {_fmt_sym(z)}" for i, z in enumerate(zeros[:3]))
         steps.append(StepAction(latex=rf"\boxed{{{roots_str}}}", pause_s=0.25, note="x-intercepts"))
+    elif y0 is not None:
+        steps.append(StepAction(latex=rf"\boxed{{f(0) = {_fmt_sym(y0)}}}", pause_s=0.25, note="No real x-intercept"))
     else:
         steps.append(StepAction(latex=r"\boxed{\text{No real roots}}", pause_s=0.25))
 
     diagram: DiagramSpec | None = None
-    if include_diagram and not expr.free_symbols - {var}:
-        f_num = sp.lambdify(var, expr, modules=["numpy"])
-        xs = np.linspace(xmin + 0.03 * (xmax - xmin), xmax - 0.03 * (xmax - xmin), 110)
-        with np.errstate(all="ignore"):
-            ys = np.broadcast_to(np.asarray(f_num(xs), dtype=float), xs.shape).copy()
+    if include_diagram:
+        extra_np = {
+            "acot": lambda u: np.arctan(1.0 / u),
+            "asec": lambda u: np.arccos(1.0 / u),
+            "acsc": lambda u: np.arcsin(1.0 / u),
+        }
+        f_num = sp.lambdify(var, expr, modules=[extra_np, "numpy"])
 
-        finite_mask = np.isfinite(ys)
-        if np.any(finite_mask):
-            ys_fin = ys[finite_mask]
+        sampled_xs: list[np.ndarray] = []
+        sampled_ys: list[np.ndarray] = []
+        for iv_lo, iv_hi, l_open, r_open in valid_intervals:
+            eps_l = min(0.015, 0.04 * (iv_hi - iv_lo)) if l_open else 0.0
+            eps_r = min(0.015, 0.04 * (iv_hi - iv_lo)) if r_open else 0.0
+            if iv_hi - eps_r <= iv_lo + eps_l + 1e-6:
+                continue
+            n_pts = max(45, int(round(140 * (iv_hi - iv_lo) / max(xmax - xmin, 1e-6))))
+            xs_iv = np.linspace(iv_lo + eps_l, iv_hi - eps_r, n_pts)
+            ys_iv = _eval_real_array(f_num, xs_iv)
+            sampled_xs.append(xs_iv)
+            sampled_ys.append(ys_iv)
+
+        all_fin_ys = np.concatenate([ys[np.isfinite(ys)] for ys in sampled_ys]) if sampled_ys else np.array([], dtype=float)
+        if len(all_fin_ys) >= 2:
             # Use robust bounds when asymptotes exist (e.g. tan(x), 1/x)
-            q_lo = float(np.percentile(ys_fin, 5))
-            q_hi = float(np.percentile(ys_fin, 95))
-            core_span = max(q_hi - q_lo, 2.0)
-            y_lo = max(q_lo - 0.35 * core_span, -10.0)
-            y_hi = min(q_hi + 0.35 * core_span, 10.0)
-            if y_lo > -0.5 and y_hi > 0.5:
-                y_lo = min(y_lo, -0.5)
-            if y_hi < 0.5 and y_lo < -0.5:
-                y_hi = max(y_hi, 0.5)
+            q_lo = float(np.percentile(all_fin_ys, 5))
+            q_hi = float(np.percentile(all_fin_ys, 95))
+            has_bounded_dom = isinstance(dom, sp.Interval) and dom.start.is_finite and dom.end.is_finite
+            if has_bounded_dom and float(np.max(all_fin_ys) - np.min(all_fin_ys)) <= 18.0:
+                raw_lo, raw_hi = float(np.min(all_fin_ys)), float(np.max(all_fin_ys))
+                core_span = max(raw_hi - raw_lo, 1.5)
+                y_lo = min(-0.22 * core_span, raw_lo - 0.18 * core_span)
+                y_hi = max(0.22 * core_span, raw_hi + 0.24 * core_span)
+            else:
+                core_span = max(q_hi - q_lo, 2.0)
+                y_lo = max(q_lo - 0.35 * core_span, -10.0)
+                y_hi = min(q_hi + 0.35 * core_span, 10.0)
+                if y_lo > -0.5 and y_hi > 0.5:
+                    y_lo = min(y_lo, -0.5)
+                if y_hi < 0.5 and y_lo < -0.5:
+                    y_hi = max(y_hi, 0.5)
 
-            in_bounds = finite_mask & (ys >= y_lo + 0.02 * (y_hi - y_lo)) & (ys <= y_hi - 0.02 * (y_hi - y_lo))
             curves: list[np.ndarray] = []
-            cur_branch: list[tuple[float, float]] = []
             jump_limit = 0.65 * (y_hi - y_lo)
-            for idx in range(len(xs)):
-                if in_bounds[idx]:
-                    if cur_branch and abs(float(ys[idx]) - cur_branch[-1][1]) > jump_limit:
+            margin_y = 0.015 * (y_hi - y_lo)
+            for xs_iv, ys_iv in zip(sampled_xs, sampled_ys):
+                in_bounds = np.isfinite(ys_iv) & (ys_iv >= y_lo + margin_y) & (ys_iv <= y_hi - margin_y)
+                cur_branch: list[tuple[float, float]] = []
+                for idx in range(len(xs_iv)):
+                    if in_bounds[idx]:
+                        if cur_branch and abs(float(ys_iv[idx]) - cur_branch[-1][1]) > jump_limit:
+                            if len(cur_branch) >= 2:
+                                curves.append(np.asarray(cur_branch, dtype=float))
+                            cur_branch = []
+                        cur_branch.append((float(xs_iv[idx]), float(ys_iv[idx])))
+                    else:
                         if len(cur_branch) >= 2:
                             curves.append(np.asarray(cur_branch, dtype=float))
                         cur_branch = []
-                    cur_branch.append((float(xs[idx]), float(ys[idx])))
-                else:
-                    if len(cur_branch) >= 2:
-                        curves.append(np.asarray(cur_branch, dtype=float))
-                    cur_branch = []
-            if len(cur_branch) >= 2:
-                curves.append(np.asarray(cur_branch, dtype=float))
+                if len(cur_branch) >= 2:
+                    curves.append(np.asarray(cur_branch, dtype=float))
 
             dots: list[tuple[float, float, str]] = []
+            annotations: list[tuple[float, float, str]] = []
+            x_span = max(xmax - xmin, 1e-6)
+            y_span = max(y_hi - y_lo, 1e-6)
             for z in zeros[:4]:
                 zx = float(sp.N(z))
                 dots.append((zx, 0.0, _fmt_sym(z)))
             if y0 is not None and y0.is_real and y0.is_number:
                 fy0 = float(sp.N(y0))
                 if abs(fy0) > 1e-6 and y_lo <= fy0 <= y_hi:
-                    dots.append((0.0, fy0, _fmt_sym(y0)))
+                    dots.append((0.0, fy0, ""))
+                    probe_r = _eval_real_array(f_num, np.array([0.08 * x_span]))[0]
+                    x_off = 0.15 * x_span if (np.isfinite(probe_r) and probe_r < fy0) else -0.15 * x_span
+                    annotations.append((x_off, fy0 + 0.04 * y_span, _fmt_sym(y0)))
+            for bx, by, blbl in boundary_dots:
+                if y_lo <= by <= y_hi and all(np.hypot(bx - dx, by - dy) > 0.08 for dx, dy, _ in dots):
+                    dots.append((bx, by, ""))
+                    annotations.append((bx, min(y_hi - 0.06 * y_span, by + 0.11 * y_span), blbl))
 
             diagram = _make_diagram_spec(
                 x_range=(xmin, xmax),
                 y_range=(y_lo, y_hi),
                 curves=curves,
                 dots=dots,
+                annotations=annotations,
                 x_label=vname,
                 y_label="y",
             )
@@ -938,7 +1381,7 @@ def solve_math_problem(problem_str: str, include_diagram: bool = True) -> Soluti
     if plot_plan is not None:
         return plot_plan
 
-    if re.match(r"^\s*d\s*/\s*d[a-zA-Z]\b", raw, re.IGNORECASE):
+    if re.match(r"^\s*(?:d\s*/\s*d[a-zA-Z]\b|t[uü]revi?|derivative|differentiate|diff\b)", _turkish_lower(raw)):
         deriv_plan = _solve_derivative(raw, include_diagram=include_diagram)
         if deriv_plan is not None:
             return deriv_plan
@@ -950,8 +1393,9 @@ def solve_math_problem(problem_str: str, include_diagram: bool = True) -> Soluti
     else:
         lhs_str, rhs_str = raw, "0"
 
-    lhs = parse_expr(lhs_str, transformations=_TRANSFORMS)
-    rhs = parse_expr(rhs_str, transformations=_TRANSFORMS)
+    use_euler = bool(re.search(r"\b(?:exp|ln|log)\b|e\s*\^", raw))
+    lhs = _parse_math_expr(lhs_str, prefer_euler_e=use_euler)
+    rhs = _parse_math_expr(rhs_str, prefer_euler_e=use_euler)
     expr = sp.expand(lhs - rhs)
 
     free_syms = sorted(expr.free_symbols, key=lambda s: s.name)

@@ -189,6 +189,8 @@ def _compute_initial_cam_offset(
 
 def run_pen_simulation(
     problem: str | None = "x^2 - 5x + 6 = 0",
+    ask: str | None = None,
+    brain_mode: str = "auto",
     write_text: str | None = None,
     draw_preset: str | None = None,
     draw_json: str | None = None,
@@ -209,9 +211,10 @@ def run_pen_simulation(
     """Execute an arm-free 6-DOF physical pen simulation in MuJoCo and return tracking/contact metrics."""
     from drawing_engine import compose_custom_drawing, compose_drawing_preset
     from math_composer import PageComposer
+    from pen_brain import PenBrain
     from pen_controller import HumanPenImpedanceController, compute_trajectory_derivatives
     from pen_scene import NIB_RADIUS, PAPER_DEFAULT_HALF, PAPER_DEFAULT_POS, build_pen_only_xml, prepare_pen_model
-    from problem_solver import solve_math_problem, solve_with_llm
+    from problem_solver import solve_math_problem
 
     proj_dir = os.path.dirname(os.path.abspath(__file__))
     if out_dir is None:
@@ -245,25 +248,97 @@ def run_pen_simulation(
     resolved_paper_style = _resolve_paper_style(paper_style, showcase, write_text, draw_preset, draw_json)
     show_graph_label = False
 
-    if showcase:
+    if ask is not None:
+        brain = PenBrain(mode=brain_mode, llm_url=llm_url, llm_model=llm_model, llm_key=llm_key)
+        page_plan = brain.plan(ask, include_diagram=include_diagram)
+        print(f"Brain: {page_plan.brain_source} | Task: {page_plan.task_type}")
+        for vnote in page_plan.verification_notes:
+            print(f"Brain note: {vnote}")
+
+        resolved_paper_style = page_plan.paper_style if paper_style == "auto" else paper_style
+        draw_box = (px - 0.11, py - 0.08, px + 0.11, py + 0.055)
+        drawing_strokes = None
+        if page_plan.drawing_spec is not None:
+            _, drawing_strokes = compose_custom_drawing(page_plan.drawing_spec, draw_box, provider, rng)
+        elif page_plan.drawing_preset is not None:
+            _, drawing_strokes = compose_drawing_preset(page_plan.drawing_preset, draw_box, provider, rng)
+
+        if (
+            page_plan.task_type == "solve"
+            and not page_plan.text_blocks
+            and not drawing_strokes
+            and not page_plan.heading_text
+        ):
+            traj = composer.compose(
+                latex_lines=page_plan.latex_lines,
+                diagram=page_plan.diagram if include_diagram else None,
+                char_h=0.010,
+                start_hover_z=0.004,
+            )
+            show_graph_label = bool(include_diagram and page_plan.diagram is not None)
+        elif (
+            page_plan.task_type == "write"
+            and not page_plan.latex_lines
+            and not drawing_strokes
+            and page_plan.diagram is None
+            and not page_plan.heading_text
+        ):
+            traj = composer.compose_text(
+                "\n".join(page_plan.text_blocks),
+                char_h=0.0095,
+                line_spacing=0.017,
+                start_hover_z=0.004,
+                thinking_pause_s=0.16,
+                box_xy=None,
+            )
+        elif (
+            page_plan.task_type == "draw"
+            and drawing_strokes
+            and not page_plan.text_blocks
+            and not page_plan.latex_lines
+            and page_plan.diagram is None
+            and not page_plan.heading_text
+        ):
+            traj = composer.compose_drawing(drawing_strokes, start_hover_z=0.004, section_pause_s=0.12)
+        else:
+            traj = composer.compose_mixed_page(
+                heading_text=page_plan.heading_text,
+                text_blocks=page_plan.text_blocks,
+                latex_lines=page_plan.latex_lines,
+                diagram=page_plan.diagram if include_diagram else None,
+                drawing_strokes=drawing_strokes,
+                char_h=0.0092,
+                start_hover_z=0.004,
+                thinking_pause_s=0.22,
+            )
+        header_text = page_plan.header_text
+        mode_desc = f"Ask ({page_plan.task_type} via {page_plan.brain_source})"
+    elif showcase:
         showcase_prob = "int_0^2 x^2 dx" if (not problem or problem == "x^2 - 5x + 6 = 0") else problem
-        if llm_url and llm_model:
-            plan = solve_with_llm(showcase_prob, api_url=llm_url, model=llm_model, api_key=llm_key)
+        if (llm_url and llm_model) or brain_mode == "llm":
+            brain = PenBrain(mode="llm", llm_url=llm_url, llm_model=llm_model, llm_key=llm_key)
+            p_plan = brain.plan(showcase_prob, include_diagram=include_diagram)
+            latex_lines = p_plan.latex_lines
+            diagram_obj = p_plan.diagram if include_diagram else None
+            header_prob = p_plan.header_text
         else:
             plan = solve_math_problem(showcase_prob, include_diagram=include_diagram)
+            latex_lines = [st.latex for st in plan.steps]
+            diagram_obj = plan.diagram if include_diagram else None
+            header_prob = plan.question_text
         sketch_box = (px + 0.042, py - 0.085, px + 0.122, py - 0.015)
         sketch_title, sketch_strokes = compose_drawing_preset("house", sketch_box, provider, rng)
         traj = composer.compose_mixed_page(
             heading_text="Autonomous Pen Demo",
             text_blocks=["Kalem kendi kendine yaziyor.", "Integral + sketch:"],
-            latex_lines=[st.latex for st in plan.steps],
-            diagram=plan.diagram if include_diagram else None,
+            latex_lines=latex_lines,
+            diagram=diagram_obj,
             drawing_strokes=sketch_strokes,
             char_h=0.0092,
             start_hover_z=0.004,
             thinking_pause_s=0.22,
         )
-        header_text = f"Showcase:  {plan.question_text}  &  {sketch_title}"
+        header_text = f"Showcase:  {header_prob}  &  {sketch_title}"
         mode_desc = f"Showcase ({showcase_prob} + house)"
     elif write_text is not None:
         clean_text = write_text.replace("\\n", "\n")
@@ -290,20 +365,27 @@ def run_pen_simulation(
         mode_desc = f"Drawing ({title})"
     else:
         prob_str = problem if (problem and problem.strip()) else "x^2 - 5x + 6 = 0"
-        if llm_url and llm_model:
-            plan = solve_with_llm(prob_str, api_url=llm_url, model=llm_model, api_key=llm_key)
+        if (llm_url and llm_model) or brain_mode == "llm":
+            brain = PenBrain(mode="llm", llm_url=llm_url, llm_model=llm_model, llm_key=llm_key)
+            p_plan = brain.plan(prob_str, include_diagram=include_diagram)
+            for vnote in p_plan.verification_notes:
+                print(f"Brain note: {vnote}")
+            latex_lines = p_plan.latex_lines
+            diagram_obj = p_plan.diagram if include_diagram else None
+            header_text = p_plan.header_text
         else:
             plan = solve_math_problem(prob_str, include_diagram=include_diagram)
-        latex_lines = [st.latex for st in plan.steps]
+            latex_lines = [st.latex for st in plan.steps]
+            diagram_obj = plan.diagram if include_diagram else None
+            header_text = plan.question_text
         traj = composer.compose(
             latex_lines=latex_lines,
-            diagram=plan.diagram if include_diagram else None,
+            diagram=diagram_obj,
             char_h=0.010,
             start_hover_z=0.004,
         )
-        header_text = plan.question_text
-        show_graph_label = bool(include_diagram and plan.diagram is not None)
-        mode_desc = f"Problem ({plan.question_text})"
+        show_graph_label = bool(include_diagram and diagram_obj is not None)
+        mode_desc = f"Problem ({header_text})"
 
     n_steps = len(traj.targets)
     print(f"Mode: {mode_desc} | Style: {active_style} | Camera: {camera} | Paper: {resolved_paper_style}")
@@ -541,6 +623,9 @@ def run_pen_simulation(
 def _build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Run arm-free physical MuJoCo pen handwriting & sketching simulation.")
     parser.add_argument("--problem", type=str, default="x^2 - 5x + 6 = 0", help="Math equation, integral, geometry, or plot prompt.")
+    parser.add_argument("--ask", type=str, default=None, help="Free-form Turkish/English prompt routed via hybrid PenBrain.")
+    parser.add_argument("--brain", choices=["auto", "llm", "offline"], default="auto", help="Cognitive brain backend mode.")
+    parser.add_argument("--check-brain", action="store_true", help="Inspect available local/cloud LLM brain backends and exit.")
     parser.add_argument("--write", type=str, default=None, help="Free-form English/Turkish prose text to write.")
     parser.add_argument("--draw", type=str, default=None, help="Freehand drawing preset name (see --list-drawings).")
     parser.add_argument("--draw-json", type=str, default=None, help="Custom drawing JSON file path or inline JSON string.")
@@ -570,6 +655,12 @@ def main() -> None:
     parser = _build_arg_parser()
     args = parser.parse_args()
 
+    if args.check_brain:
+        from pen_brain import format_brain_status
+
+        print(format_brain_status(llm_url=args.llm_url, llm_model=args.llm_model, llm_key=args.llm_key))
+        return
+
     if args.list_drawings:
         from drawing_engine import list_drawing_presets
 
@@ -580,6 +671,8 @@ def main() -> None:
 
     run_pen_simulation(
         problem=args.problem,
+        ask=args.ask,
+        brain_mode=args.brain,
         write_text=args.write,
         draw_preset=args.draw,
         draw_json=args.draw_json,

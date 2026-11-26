@@ -421,6 +421,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Run physical MuJoCo handwriting, writing, and sketching simulation.")
     parser.add_argument("--mode", choices=["pen", "arm"], default="pen", help="Simulation mode: arm-free pen (default) or legacy MyoArm.")
     parser.add_argument("--problem", type=str, default="x^2 - 5x + 6 = 0", help="Math equation, integral, geometry, or plot prompt.")
+    parser.add_argument("--ask", type=str, default=None, help="Free-form Turkish/English prompt routed via hybrid PenBrain (pen mode).")
+    parser.add_argument("--brain", choices=["auto", "llm", "offline"], default="auto", help="Cognitive brain mode (pen mode).")
+    parser.add_argument("--check-brain", action="store_true", help="Inspect available local/cloud LLM brain backends and exit.")
     parser.add_argument("--write", type=str, default=None, help="Free-form English/Turkish prose text to write (pen mode).")
     parser.add_argument("--draw", type=str, default=None, help="Freehand drawing preset name (pen mode).")
     parser.add_argument("--draw-json", type=str, default=None, help="Custom drawing JSON path or inline JSON string (pen mode).")
@@ -446,6 +449,12 @@ def main() -> None:
     )
     args = parser.parse_args()
 
+    if args.check_brain:
+        from pen_brain import format_brain_status
+
+        print(format_brain_status(llm_url=args.llm_url, llm_model=args.llm_model, llm_key=args.llm_key))
+        return
+
     if args.list_drawings:
         from drawing_engine import list_drawing_presets
 
@@ -460,6 +469,8 @@ def main() -> None:
         cam = args.camera if args.camera is not None else "reader_cam"
         run_pen_simulation(
             problem=args.problem,
+            ask=args.ask,
+            brain_mode=args.brain,
             write_text=args.write,
             draw_preset=args.draw,
             draw_json=args.draw_json,
