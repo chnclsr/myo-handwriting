@@ -368,7 +368,7 @@ def run_pen_simulation(
         sketch_title, sketch_strokes = compose_drawing_preset("house", sketch_box, provider, rng)
         traj = composer.compose_mixed_page(
             heading_text="Autonomous Pen Demo",
-            text_blocks=["Kalem kendi kendine yaziyor.", "Integral + sketch:"],
+            text_blocks=["Autonomous physical pen writing.", "Integral + sketch:"],
             latex_lines=latex_lines,
             diagram=diagram_obj,
             drawing_strokes=sketch_strokes,

@@ -25,6 +25,7 @@
 ## Table of Contents
 
 - [System Architecture](#system-architecture)
+- [Multi-Camera 3D Capture & Cost Efficiency](#multi-camera-3d-capture--cost-efficiency)
 - [Showcase](#showcase)
 - [Step-by-Step Engineering Walkthrough](#step-by-step-engineering-walkthrough)
 - [Repository Structure](#repository-structure)
@@ -39,6 +40,40 @@
 ![Myo-Handwriting System Architecture](docs/system-architecture.svg)
 
 > Open [docs/system-architecture.html](docs/system-architecture.html) in any browser for the full editorial architecture document with detailed tier notes.
+
+---
+
+## Multi-Camera 3D Capture & Cost Efficiency
+
+Generative video models (diffusion and autoregressive video generators) are ill-suited for long-form educational math and handwriting videos: generating a 1–3 minute clip requires expensive GPU clusters, text and equations frequently hallucinate or melt across frames, and every render is locked to a single baked camera perspective.
+
+`myo-handwriting` takes a fundamentally different, **physics-first** approach:
+
+1. **Reason once in text** — a single lightweight text-only LLM call (or `$0` offline SymPy) produces a verified step-by-step page plan.
+2. **Simulate once in 3D physics** — one deterministic 500 Hz MuJoCo rollout runs on a standard CPU (~30–45 s) with sub-millimeter tracking (`~0.14 mm` mean XY error) and genuine contact-gated ink deposition.
+3. **Record from arbitrary 3D angles & distances for free** — because the pen, paper, ink texture, and shadows live in a true 3D scene, any number of calibrated cameras (`top_cam`, `reader_cam`, `left_quarter_cam`, `closeup_cam`, `follow_cam`, `writing_cam`, or an interactive 3D free camera) can capture the exact same solution simultaneously—with zero extra LLM tokens, zero physics re-simulation, and perfect multi-view geometric consistency.
+
+### 3D Camera Rig & Simultaneous Multi-Distance Captures
+
+<p align="center">
+  <img src="assets/images/multicam_rig_3d.png" alt="3D MuJoCo multi-camera rig showing 4 calibrated virtual cameras and their synchronized captures" width="960" />
+</p>
+
+### Synchronized 4-Camera Recording From a Single Rollout
+
+<p align="center">
+  <img src="assets/images/multicam_sync.gif" alt="Four synchronized MuJoCo cameras recording the same 500 Hz handwriting rollout simultaneously" width="880" />
+</p>
+
+### Why Physics-Driven Rendering Beats Generative Video Models Here
+
+| Dimension | Generative Video Models | `myo-handwriting` (LLM + 500 Hz MuJoCo) |
+| --- | --- | --- |
+| **Cost per 2-min solution video** | High (GPU-minutes / API video billing per attempt) | Near-zero (`< 1` text-only LLM request or `$0` offline SymPy + local CPU render) |
+| **Multi-angle & multi-distance capture** | Single fixed view; regenerating another angle breaks geometry | Arbitrary synchronized 3D cameras (`19 cm` macro to `53 cm` wide + overhead) from **one** rollout |
+| **Math & handwriting legibility** | Prone to garbled symbols, drifting ink, and arithmetic errors | 100% deterministic, crisp, verified formulas and permanent physical ink |
+| **3D consistency & lighting** | Approximate temporal coherence | Exact rigid-body pose, cast shadows, and contact-gated ink (`fn > 0.05 N`) |
+| **Editability & dataset generation** | Stochastic re-rolls per change | Deterministic seeded replay (`--seed`), instant camera/speed/stationery switches, ideal for synthetic multi-view datasets |
 
 ---
 
