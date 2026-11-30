@@ -50,9 +50,9 @@
 | :---: | :---: |
 | ![Word problem solving in MuJoCo](assets/images/pump_word_problem.png) | ![Probability step-by-step ink output](assets/images/probability_ink.png) |
 
-| Full Handwritten Poisson Proof (Physical Ink) | Biomechanical MyoArm + MyoHand Tripod Grip (`run_writing.py`) |
+| Full Handwritten Poisson Solution (Physical Ink) | Biomechanical MyoArm + MyoHand Tripod Grip (`run_writing.py`) |
 | :---: | :---: |
-| ![Poisson MGF handwritten proof](assets/images/poisson_proof_ink.png) | ![MyoHand tripod grip writing](assets/images/myohand_grip.png) |
+| ![Poisson probability handwritten solution](assets/images/poisson_proof_ink.png) | ![MyoHand tripod grip writing](assets/images/myohand_grip.png) |
 
 ### Simulation Demo Videos
 
