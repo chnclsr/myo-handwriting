@@ -1,44 +1,104 @@
 # Myo-Handwriting
 
-Physics-based MuJoCo handwriting, mathematical problem-solving, and freehand sketching simulator.
+[![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776ab?style=flat-square&logo=python&logoColor=white)](https://www.python.org/)
+[![MuJoCo 3](https://img.shields.io/badge/Physics-MuJoCo%203-2d3142?style=flat-square)](https://github.com/google-deepmind/mujoco)
+[![MyoSuite](https://img.shields.io/badge/Biomechanics-MyoSuite-bf4520?style=flat-square)](https://github.com/MyoHub/myosuite)
+[![PyTorch](https://img.shields.io/badge/Neural%20Allographs-PyTorch-ee4c2c?style=flat-square&logo=pytorch&logoColor=white)](https://github.com/pytorch/pytorch)
+[![Control Rate](https://img.shields.io/badge/Simulation-500%20Hz%20Closed--Loop-4f5d75?style=flat-square)](#step-by-step-engineering-walkthrough)
 
-`myo-handwriting` combines symbolic and LLM-assisted problem solving (`PenBrain`), style-conditioned neural and procedural allograph synthesis (`NeuralAllographCVAE`), 500 Hz A4 page composition, and closed-loop physical ink deposition in MuJoCo. It supports both an **arm-free 6-DOF human-like physical pen simulator** (`run_pen.py`) and a **biomechanical MyoArm + MyoHand simulator** (`run_writing.py`).
+**Physics-based MuJoCo handwriting, mathematical problem-solving, and freehand sketching simulator.**
+
+`myo-handwriting` bridges cognitive reasoning, neural handwriting synthesis, and contact-rich rigid-body physics in a single end-to-end pipeline. Given a math equation, word problem, multi-page question booklet, or sketching prompt, the system solves or plans the page via symbolic math (`SymPy`) and/or LLMs (`PenBrain`), synthesizes writer-consistent glyph strokes with a GPU-trained Conditional Variational Autoencoder (`NeuralAllographCVAE`), times the strokes at 500 Hz using human motor-control laws, and physically writes ink onto an A4 sheet inside **MuJoCo**—either with an **arm-free 6-DOF human-grip pen** (`run_pen.py`) or a **biomechanical MyoArm + MyoHand musculoskeletal model** (`run_writing.py`).
+
+---
+
+## Table of Contents
+
+- [System Architecture](#system-architecture)
+- [Showcase](#showcase)
+- [Step-by-Step Engineering Walkthrough](#step-by-step-engineering-walkthrough)
+- [Repository Structure](#repository-structure)
+- [Installation & Setup](#installation--setup)
+- [Usage & CLI Reference](#usage--cli-reference)
+- [Credits, Upstream Repositories & Citations](#credits-upstream-repositories--citations)
+
+---
 
 ## System Architecture
 
 ![Myo-Handwriting System Architecture](docs/system-architecture.svg)
 
-> Open [docs/system-architecture.html](docs/system-architecture.html) in a browser for the full editorial architecture view with tier notes.
+> Open [docs/system-architecture.html](docs/system-architecture.html) in any browser for the full editorial architecture document with detailed tier notes.
+
+---
 
 ## Showcase
 
-### Sample Renders & Physical Ink
+### Sample Renders & Physical Ink Sheets
 
-| Word Problem Solving (`run_pen.py`) | Probability Proof — Physical Ink |
+| 6-DOF Physical Pen — Word Problem (`run_pen.py`) | Step-by-Step Probability Ink Output |
 | :---: | :---: |
 | ![Word problem solving in MuJoCo](assets/images/pump_word_problem.png) | ![Probability step-by-step ink output](assets/images/probability_ink.png) |
 
-| Full Handwritten Poisson Proof (Physical Ink) | Biomechanical MyoArm + MyoHand Grip (`run_writing.py`) |
+| Full Handwritten Poisson Proof (Physical Ink) | Biomechanical MyoArm + MyoHand Tripod Grip (`run_writing.py`) |
 | :---: | :---: |
 | ![Poisson MGF handwritten proof](assets/images/poisson_proof_ink.png) | ![MyoHand tripod grip writing](assets/images/myohand_grip.png) |
 
-### Demo Videos
+### Simulation Demo Videos
 
-- [Word Problem Step-by-Step Solve (MP4)](assets/videos/word_problem_solve.mp4)
-- [Adaptive Pen Writing Demo (MP4)](assets/videos/adaptive_pen_demo.mp4)
-- [Biomechanical MyoHand Writing Simulation (MP4)](assets/videos/handwriting_myohand.mp4)
+- [Word Problem Step-by-Step Solve (MP4)](assets/videos/word_problem_solve.mp4) — Arm-free 6-DOF pen solving a rate problem with closed-loop nib pacing.
+- [Adaptive Pen Writing Demo (MP4)](assets/videos/adaptive_pen_demo.mp4) — Contact-force gated ink deposition on ruled stationery.
+- [Biomechanical MyoHand Writing Simulation (MP4)](assets/videos/handwriting_myohand.mp4) — Coupled-Jacobian tripod IK with live QP tendon activation shading.
 
-## Features
+---
 
-- **Dual MuJoCo Physics Backends**:
-  - **Arm-free 6-DOF pen** (`src/myo_handwriting/pen/`): 18 g freejoint pen with human grip tilt, micro-tremor, contact-force ink deposition (`fn > 0.05 N`), adaptive stroke pacing, and interactive 2D/3D live viewers (`--live`, `--live-3d`).
-  - **Biomechanical MyoHand** (`src/myo_handwriting/myohand/`): MyoArm + MyoHand coupled-Jacobian tripod IK controller with muscle activation tendon visualization.
-- **Cognitive Problem Solving** (`src/myo_handwriting/brain/`):
-  - Solves equations, calculus, probability/statistics, geometry, and plotting prompts from natural language.
-  - Supports offline symbolic solving (`sympy`), Mistral Vibe CLI, Ollama, and OpenAI-compatible LLM endpoints.
-- **Neural & Procedural Allographs** (`src/myo_handwriting/writing/`):
-  - Pretrained `NeuralAllographCVAE` (`models/neural_allograph.pt`) covering 110 Latin, Greek, and mathematical symbols with configurable writer style variation (`--style auto|neural|procedural`, `--style-temp`).
-  - `PageComposer` applies the 2/3 Power Law velocity profile to generate smooth 500 Hz `TimedTrajectory` curves.
+## Step-by-Step Engineering Walkthrough
+
+This project was engineered across seven progressive stages, moving from musculoskeletal grasping and neural stroke generation to autonomous cognitive problem-solving and closed-loop physical pen control:
+
+### Stage 1 — Biomechanical MyoArm + MyoHand Scene & Coupled-Jacobian Tripod IK
+- **Modules:** `src/myo_handwriting/myohand/scene_builder.py`, `src/myo_handwriting/myohand/controller.py`, `src/myo_handwriting/myohand/motor_planner.py`
+- Integrated the right-arm and hand MJCF meshes, kinematic chain, and 62-tendon musculature from **MyoSuite / `myo_sim`** into a custom A4 desk writing environment (`296 mm × 210 mm` landscape sheet).
+- Built a coupled-Jacobian map $G \in \mathbb{R}^{n_v \times 27}$ that differentiates MuJoCo's polynomial `mjEQ_JOINT` shoulder-girdle equality constraints across two passes so inverse kinematics respects anatomical clavicle/scapula/humerus coupling.
+- Formulated a two-timescale operational-space tripod controller (`TripodImpedanceController`) with inverse joint metric weighting—allocating fine, nimble adjustments to fingers and wrist while keeping proximal shoulder/elbow motion smooth—plus preflight reachability verification before simulation.
+
+### Stage 2 — Real-Time QP Muscle Allocation & Tendon Visualization
+- **Module:** `src/myo_handwriting/myohand/muscle_visualizer.py`
+- Implemented `MuscleActivationEstimator`, which reads MuJoCo's sparse tendon Jacobian `data.ten_J` at each step to compute tendon moment arms $M_{\text{arm}}$ and solves a bounded quadratic program via **OSQP**:
+  $$\min_{a \in [0, 1]^{62}} \; \|a\|_2^2 + w \,\|M_{\text{arm}} a - \tau_{\text{act}}\|_2^2$$
+- Smoothed instantaneous muscle activations and mapped them dynamically onto `model.tendon_rgba` (dark crimson when relaxed → bright orange-red under contraction) for live biomechanical inspection.
+
+### Stage 3 — Style-Conditioned Neural Allograph CVAE (Google MathWriting)
+- **Modules:** `scripts/train_allograph_net.py`, `src/myo_handwriting/writing/neural_allograph.py`, `src/myo_handwriting/writing/allograph_engine.py`
+- Built a streaming ETL pipeline over **Google Research's MathWriting dataset** (`mathwriting-2024.tgz`) to extract real human online InkML symbol trajectories and pair them with procedural structural anchors across a deterministic **110-symbol vocabulary** (Latin, Greek, digits, operators, and mathematical symbols).
+- Trained `NeuralAllographCVAE` in **PyTorch** (2-layer BiGRU encoder → 16-D latent style space → sinusoidal positional 2-layer GRU decoder over `SEQ_LEN = 40` points predicting `(x, y, pen_down_logit, end_logit)` and glyph aspect ratio), saved to `models/neural_allograph.pt`.
+- Sampled a persistent page-level writer identity vector $z_{\text{writer}}$ perturbed by configurable per-glyph temperature (`--style-temp`) so every repeated letter and equation looks organically written by the same human hand, with automatic fallback to `HumanStyleAllographProvider`.
+
+### Stage 4 — 2D LaTeX Math AST, Page Composition & 500 Hz Motor Timing
+- **Modules:** `src/myo_handwriting/writing/math_composer.py`, `src/myo_handwriting/writing/drawing_engine.py`, `src/myo_handwriting/writing/pen_art.py`
+- Implemented a recursive-descent 2D math AST parser supporting fractions, roots, superscripts/subscripts, cancellations, summation/integral notation, and boxed final answers.
+- Composed multi-section A4 stationery (`exam`, `ruled`, `sketch`, `blank`), right-column plots/vector diagrams, and multi-pass Bézier freehand sketches (`PenPath`) onto world coordinates.
+- Applied the **Two-Thirds Power Law** curvilinear velocity profile and smooth ballistic air-travel arcs between pen-up transitions to emit a 500 Hz `TimedTrajectory`.
+
+### Stage 5 — Cognitive Problem Solver & Board-Aware Sketching (`PenBrain`)
+- **Modules:** `src/myo_handwriting/brain/pen_brain.py`, `src/myo_handwriting/brain/problem_solver.py`
+- Built an offline symbolic solver powered by **SymPy** for equations, derivatives, integrals, probability/algebra word problems, geometry, and function plots.
+- Unified symbolic solving with pluggable LLM backends—**Mistral Vibe CLI**, local **Ollama** / **LM Studio**, and any **OpenAI-compatible** endpoint—returning structured JSON page plans (`PenPagePlan`).
+- Added iterative visual feedback (`board_ink_map`) so multi-pass drawing prompts can inspect what ink has already been physically deposited on the page before planning the next strokes.
+
+### Stage 6 — Arm-Free 6-DOF Physical Pen, Human Grip Model & Adaptive Stroke Pacing
+- **Modules:** `src/myo_handwriting/pen/pen_scene.py`, `src/myo_handwriting/pen/pen_controller.py`, `src/myo_handwriting/writing/stroke_pacing.py`
+- Built a standalone, lightweight arm-free MuJoCo scene (`18 g` multi-part 3D pen on a `freejoint`, `NIB_RADIUS = 1.2 mm`, and a `nib_touch` contact sensor) to achieve high-precision full-page writing without arm workspace bottlenecks.
+- Modeled natural right-handed pen posture in `HumanGripPostureModel`—combining forearm pivot azimuth sweep, velocity lead/drag tilt, pen-lift pitch transitions, and 7.1–8.9 Hz physiological micro-tremor—driven by a 6-DOF Cartesian impedance wrench controller (`HumanPenImpedanceController`) with Gaussian-smoothed velocity/acceleration feedforward.
+- Engineered closed-loop `StrokePacer` (`--pacing adaptive`, default): the pen pauses target advancement whenever contact force drops to $f_n \le 0.05\text{ N}$ or planar tracking lag exceeds `1.0 mm`, and resumes once contact exceeds `0.05 N` and nib error settles within `0.4 mm` (hysteresis).
+
+### Stage 7 — Physical Ink Rendering, Interactive Live Viewers & Packaging
+- **Modules:** `src/myo_handwriting/cli/run_pen.py`, `src/myo_handwriting/cli/run_writing.py`, `src/myo_handwriting/pen/live_pen_view.py`
+- Coupled MuJoCo contact mechanics directly to ink deposition: ink pixels appear on the live A4 paper texture only when physical normal contact force exceeds `0.05 N`, exporting high-resolution PNG sheets and 30 FPS H.264 MP4 videos.
+- Added `--live` (2D camera window) and `--live-3d` (interactive MuJoCo free-camera viewer paired with an always-on-top Tkinter **Pen Controls** panel supporting live playback speed scaling and pen visibility toggling).
+- Packaged the codebase into a modular `src/myo_handwriting/` layout with root CLI launchers, `pyproject.toml`, curated English showcase media, and a validated SVG/HTML architecture diagram.
+
+---
 
 ## Repository Structure
 
@@ -46,52 +106,57 @@ Physics-based MuJoCo handwriting, mathematical problem-solving, and freehand ske
 myo-handwriting/
 ├── run_pen.py                        # Root CLI launcher for arm-free 6-DOF pen mode
 ├── run_writing.py                    # Root CLI launcher for MyoArm+MyoHand / pen mode
-├── pyproject.toml                    # Package metadata and console scripts
+├── pyproject.toml                    # Package metadata and console scripts (myo-pen, myo-writing)
 ├── requirements.txt                  # Python dependencies
 ├── src/myo_handwriting/
 │   ├── paths.py                      # Canonical project paths (models, examples, runs)
 │   ├── brain/
-│   │   ├── pen_brain.py              # LLM/Vibe/offline cognitive planner & task router
-│   │   └── problem_solver.py         # Symbolic sympy & LLM math solver
+│   │   ├── pen_brain.py              # Cognitive planner & LLM/Vibe/offline router
+│   │   └── problem_solver.py         # Symbolic SymPy & LLM math problem solver
 │   ├── writing/
 │   │   ├── allograph_engine.py       # Procedural human-style allograph engine
 │   │   ├── neural_allograph.py       # Style-conditioned NeuralAllographCVAE provider
-│   │   ├── math_composer.py          # A4 page layout & 500 Hz 2/3 power-law composer
+│   │   ├── math_composer.py          # 2D LaTeX AST, A4 layout & 500 Hz 2/3 power-law composer
 │   │   ├── drawing_engine.py         # Procedural & custom vector sketching engine
-│   │   ├── pen_art.py                # Pen path / Bézier parser & board ink map
+│   │   ├── pen_art.py                # PenPath / Bézier parser & board ink feedback map
 │   │   └── stroke_pacing.py          # Closed-loop adaptive nib-force stroke pacer
 │   ├── pen/
-│   │   ├── pen_scene.py              # Arm-free MuJoCo pen + A4 desk scene builder
-│   │   ├── pen_controller.py         # 6-DOF impedance controller & grip posture model
-│   │   └── live_pen_view.py          # Live 2D/3D viewer with speed & pen visibility controls
+│   │   ├── pen_scene.py              # Arm-free MuJoCo pen + A4 desk MJCF builder
+│   │   ├── pen_controller.py         # 6-DOF impedance controller & HumanGripPostureModel
+│   │   └── live_pen_view.py          # Live 2D/3D viewers with speed & pen-visibility controls
 │   ├── myohand/
 │   │   ├── scene_builder.py          # MyoArm + MyoHand MuJoCo scene builder
 │   │   ├── controller.py             # Coupled-Jacobian tripod IK impedance controller
-│   │   ├── motor_planner.py          # Trajectory planning helpers
-│   │   └── muscle_visualizer.py      # QP muscle activation tendon coloring
+│   │   ├── motor_planner.py          # Biomechanical trajectory planning helpers
+│   │   └── muscle_visualizer.py      # OSQP real-time muscle allocation & tendon coloring
 │   └── cli/
-│       ├── run_pen.py                # Arm-free pen simulation pipeline & CLI
-│       └── run_writing.py            # Biomechanical hand simulation pipeline & CLI
+│       ├── run_pen.py                # Arm-free pen simulation loop & CLI
+│       └── run_writing.py            # Biomechanical hand simulation loop & CLI
 ├── scripts/
 │   └── train_allograph_net.py        # GPU training script for NeuralAllographCVAE
 ├── examples/
 │   └── questions.txt                 # Sample multi-question booklet
 ├── models/
-│   ├── neural_allograph.pt           # Pretrained CVAE weights
-│   └── mathwriting_symbols_cache.pt  # Cached MathWriting InkML symbol dataset
+│   ├── neural_allograph.pt           # Pretrained CVAE weights (110 symbols)
+│   └── mathwriting_symbols_cache.pt  # Cached MathWriting InkML symbol subset
 ├── docs/
-│   ├── system-architecture.html      # Full editorial system architecture diagram
-│   └── system-architecture.svg       # Standalone SVG diagram embedded above
+│   ├── system-architecture.html      # Full editorial system architecture page
+│   └── system-architecture.svg       # Standalone SVG diagram embedded in README
 └── assets/
-    ├── images/                       # Curated showcase renders & ink sheets
+    ├── images/                       # Curated showcase renders & physical ink sheets
     └── videos/                       # Curated simulation demo videos
 ```
 
-## Setup
+---
 
-Python 3.11+ is recommended (tested on Python 3.13).
+## Installation & Setup
+
+Python **3.11+** is recommended (tested on Python 3.13).
 
 ```bash
+git clone https://github.com/chnclsr/myo-handwriting.git
+cd myo-handwriting
+
 python -m venv .venv
 # Windows (PowerShell):
 .\.venv\Scripts\Activate.ps1
@@ -99,45 +164,86 @@ python -m venv .venv
 # source .venv/bin/activate
 
 pip install -r requirements.txt
-# Optional: install as an editable package to expose `myo-pen` and `myo-writing` CLI commands
+
+# Optional: install as an editable package to expose `myo-pen` and `myo-writing` commands
 pip install -e . --no-deps
 ```
 
-> **Note:** For GPU acceleration when training or running the neural allograph model, install the CUDA-enabled PyTorch build matching your system from [pytorch.org](https://pytorch.org/get-started/locally/).
+> **GPU Acceleration:** To train `NeuralAllographCVAE` on CUDA, install the matching CUDA-enabled PyTorch wheel from [pytorch.org/get-started](https://pytorch.org/get-started/locally/). Inference runs smoothly on CPU as well.
 
-## Usage
+> **Optional LLM Backends:** `PenBrain` automatically checks for a local [Ollama](https://github.com/ollama/ollama) server (`127.0.0.1:11434`), LM Studio (`127.0.0.1:1234`), [Mistral Vibe CLI](https://github.com/mistralai/mistral-vibe), or custom OpenAI-compatible credentials passed via `--llm-url`, `--llm-model`, and `--llm-key`. Run `python run_pen.py --check-brain` to inspect active backends; offline symbolic math solving via SymPy works without any LLM configured.
 
-### Arm-Free 6-DOF Physical Pen (`run_pen.py`)
+---
+
+## Usage & CLI Reference
+
+### Common Workflows
 
 ```bash
-# Solve a math problem and save physical ink PNG + MP4 video under runs/
+# 1. Solve a math equation with offline symbolic verification and export PNG + MP4 under runs/
 python run_pen.py --problem "x^2 - 5x + 6 = 0"
 
-# Ask an open-ended question or freehand drawing prompt
-python run_pen.py --ask "Solve x^3 - 4x = 0 and sketch its graph"
+# 2. Ask a word problem, proof, or sketching prompt via PenBrain
+python run_pen.py --ask "A pump fills 7 liters every 4 minutes. How long will it take to fill 21 liters?"
 
-# List and run freehand drawing presets
-python run_pen.py --list-drawings
-python run_pen.py --draw sine_wave
-
-# Run a multi-question booklet (defaults to examples/questions.txt)
+# 3. Process a multi-question exam booklet (defaults to examples/questions.txt)
 python run_pen.py --booklet examples/questions.txt
 
-# Watch interactively in 3D without writing an MP4
+# 4. List and draw built-in vector sketching presets
+python run_pen.py --list-drawings
+python run_pen.py --draw unit_circle
+
+# 5. Explore interactively in 3D with live speed & pen-toggle controls (skip MP4 export)
 python run_pen.py --problem "x^2 - 5x + 6 = 0" --live-3d --no-video
 
-# Inspect available LLM / brain backends
-python run_pen.py --check-brain
-```
-
-### Biomechanical MyoHand (`run_writing.py`)
-
-```bash
+# 6. Run the biomechanical MyoArm + MyoHand simulation with QP muscle shading
 python run_writing.py --mode arm --problem "x^2 - 5x + 6 = 0"
-```
 
-### Retraining the Neural Allograph Model
-
-```bash
+# 7. Retrain NeuralAllographCVAE from Google's MathWriting dataset
 python scripts/train_allograph_net.py
 ```
+
+### Key CLI Flags (`run_pen.py`)
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--problem TEXT` | — | Math equation, derivative, integral, geometry, or plot prompt |
+| `--ask TEXT` | — | Natural-language question to solve or subject to sketch |
+| `--booklet FILE` | `examples/questions.txt` | UTF-8 file with one question per non-empty line |
+| `--draw PRESET` | — | Built-in vector drawing preset (`--list-drawings` to list) |
+| `--brain {auto,llm,vibe,offline}` | `auto` | Cognitive backend selection (`--check-brain` to inspect) |
+| `--style {auto,neural,procedural}` | `auto` | Handwriting stroke synthesizer (`--style-temp` sets variation) |
+| `--pacing {adaptive,fixed}` | `adaptive` | Closed-loop nib-force pacing vs. open-loop replay |
+| `--speed FLOAT` | `1.0` | Playback and video speed multiplier |
+| `--live` / `--live-3d` | off | Open live 2D camera view or interactive 3D MuJoCo scene |
+| `--paper-style {auto,exam,ruled,sketch,blank}` | `auto` | Printed A4 stationery layout |
+| `--no-video` | off | Skip MP4 encoding (keep rendered physical ink PNG) |
+
+---
+
+## Credits, Upstream Repositories & Citations
+
+`myo-handwriting` builds directly on the following open-source repositories, datasets, and scientific works:
+
+### Upstream Repositories & Datasets
+
+| Project / Dataset | Repository / Source | Role in `myo-handwriting` |
+| --- | --- | --- |
+| **MuJoCo** | [google-deepmind/mujoco](https://github.com/google-deepmind/mujoco) | 500 Hz rigid-body contact physics, `nib_touch` force sensing, offscreen rendering, and interactive 3D viewer |
+| **MyoSuite** & **MyoSim** | [MyoHub/myosuite](https://github.com/MyoHub/myosuite) · [MyoHub/myo_sim](https://github.com/MyoHub/myo_sim) | Biomechanical MyoArm + MyoHand anatomical XML meshes, coupled shoulder-girdle constraints, and 62-tendon musculature |
+| **Google Research MathWriting** | [google-research/mathwriting](https://github.com/google-research/google-research/tree/master/mathwriting) | Real human online InkML handwritten mathematical symbol trajectories used to train `NeuralAllographCVAE` |
+| **PyTorch** | [pytorch/pytorch](https://github.com/pytorch/pytorch) | Implementation and GPU training of the style-conditioned BiGRU/GRU `NeuralAllographCVAE` |
+| **SymPy** | [sympy/sympy](https://github.com/sympy/sympy) | Offline symbolic algebra, calculus, and analytical solution verification |
+| **OSQP** | [osqp/osqp](https://github.com/osqp/osqp) | Real-time quadratic programming solver for bounded muscle activation estimation |
+| **NumPy** & **SciPy** | [numpy/numpy](https://github.com/numpy/numpy) · [scipy/scipy](https://github.com/scipy/scipy) | Vectorized kinematics, spline evaluation, Gaussian trajectory differentiation, and sparse QP matrices |
+| **Pillow** & **ImageIO** | [python-pillow/Pillow](https://github.com/python-pillow/Pillow) · [imageio/imageio](https://github.com/imageio/imageio) | Dynamic A4 paper textures, physical ink rasterization, and MP4 video encoding (`imageio-ffmpeg`) |
+| **Mistral Vibe** & **Ollama** | [mistralai/mistral-vibe](https://github.com/mistralai/mistral-vibe) · [ollama/ollama](https://github.com/ollama/ollama) | Optional CLI and local LLM backends for `PenBrain` multi-step reasoning and iterative sketching |
+
+### Academic References
+
+- **MuJoCo:** Todorov, E., Erez, T., & Tassa, Y. (2012). *MuJoCo: A physics engine for model-based control.* IEEE/RSJ International Conference on Intelligent Robots and Systems (IROS), 5026–5033.
+- **MyoSuite:** Caggiano, V., Wang, H., Durandau, G., Sartori, M., & Kumar, V. (2022). *MyoSuite — A contact-rich simulation suite for musculoskeletal motor control.* Learning for Dynamics & Control (L4DC), PMLR 168.
+- **MathWriting:** Gervais, P., Deselaers, T., & Keysers, D. (2024). *MathWriting: A Dataset For Handwritten Mathematical Expression Recognition.* arXiv:2404.10690.
+- **OSQP:** Stellato, B., Banjac, G., Goulart, P., Bemporad, A., & Boyd, S. (2020). *OSQP: An operator splitting solver for quadratic programs.* Mathematical Programming Computation, 12(4), 637–672.
+- **Two-Thirds Power Law:** Lacquaniti, F., Terzuolo, C., & Viviani, P. (1983). *The law relating the kinematic and figural aspects of drawing movements.* Acta Psychologica, 54(1–3), 115–130.
+- **Operational-Space Control:** Khatib, O. (1987). *A unified approach for motion and force control of robot manipulators: The operational space formulation.* IEEE Journal on Robotics and Automation, 3(1), 43–53.
