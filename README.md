@@ -59,20 +59,19 @@ This project was engineered across seven progressive stages, moving from musculo
 ### Stage 1 — Biomechanical MyoArm + MyoHand Scene & Coupled-Jacobian Tripod IK
 - **Modules:** `src/myo_handwriting/myohand/scene_builder.py`, `src/myo_handwriting/myohand/controller.py`, `src/myo_handwriting/myohand/motor_planner.py`
 - Integrated the right-arm and hand MJCF meshes, kinematic chain, and 62-tendon musculature from **MyoSuite / `myo_sim`** into a custom A4 desk writing environment (`296 mm × 210 mm` landscape sheet).
-- Built a coupled-Jacobian map $G \in \mathbb{R}^{n_v \times 27}$ that differentiates MuJoCo's polynomial `mjEQ_JOINT` shoulder-girdle equality constraints across two passes so inverse kinematics respects anatomical clavicle/scapula/humerus coupling.
+- Built a coupled-Jacobian map (`nv × 27`) that differentiates MuJoCo's polynomial `mjEQ_JOINT` shoulder-girdle equality constraints across two passes so inverse kinematics respects anatomical clavicle/scapula/humerus coupling.
 - Formulated a two-timescale operational-space tripod controller (`TripodImpedanceController`) with inverse joint metric weighting—allocating fine, nimble adjustments to fingers and wrist while keeping proximal shoulder/elbow motion smooth—plus preflight reachability verification before simulation.
 
 ### Stage 2 — Real-Time QP Muscle Allocation & Tendon Visualization
 - **Module:** `src/myo_handwriting/myohand/muscle_visualizer.py`
-- Implemented `MuscleActivationEstimator`, which reads MuJoCo's sparse tendon Jacobian `data.ten_J` at each step to compute tendon moment arms $M_{\text{arm}}$ and solves a bounded quadratic program via **OSQP**:
-  $$\min_{a \in [0, 1]^{62}} \; \|a\|_2^2 + w \,\|M_{\text{arm}} a - \tau_{\text{act}}\|_2^2$$
+- Implemented `MuscleActivationEstimator`, which reads MuJoCo's sparse tendon Jacobian `data.ten_J` at each step to compute tendon moment arms and solves a bounded quadratic program (`a ∈ [0, 1]` across all 62 tendons) via **OSQP**, balancing minimum muscle effort against actuator torque matching.
 - Smoothed instantaneous muscle activations and mapped them dynamically onto `model.tendon_rgba` (dark crimson when relaxed → bright orange-red under contraction) for live biomechanical inspection.
 
 ### Stage 3 — Style-Conditioned Neural Allograph CVAE (Google MathWriting)
 - **Modules:** `scripts/train_allograph_net.py`, `src/myo_handwriting/writing/neural_allograph.py`, `src/myo_handwriting/writing/allograph_engine.py`
 - Built a streaming ETL pipeline over **Google Research's MathWriting dataset** (`mathwriting-2024.tgz`) to extract real human online InkML symbol trajectories and pair them with procedural structural anchors across a deterministic **110-symbol vocabulary** (Latin, Greek, digits, operators, and mathematical symbols).
 - Trained `NeuralAllographCVAE` in **PyTorch** (2-layer BiGRU encoder → 16-D latent style space → sinusoidal positional 2-layer GRU decoder over `SEQ_LEN = 40` points predicting `(x, y, pen_down_logit, end_logit)` and glyph aspect ratio), saved to `models/neural_allograph.pt`.
-- Sampled a persistent page-level writer identity vector $z_{\text{writer}}$ perturbed by configurable per-glyph temperature (`--style-temp`) so every repeated letter and equation looks organically written by the same human hand, with automatic fallback to `HumanStyleAllographProvider`.
+- Sampled a persistent page-level writer identity vector (`z_writer`) perturbed by configurable per-glyph temperature (`--style-temp`) so every repeated letter and equation looks organically written by the same human hand, with automatic fallback to `HumanStyleAllographProvider`.
 
 ### Stage 4 — 2D LaTeX Math AST, Page Composition & 500 Hz Motor Timing
 - **Modules:** `src/myo_handwriting/writing/math_composer.py`, `src/myo_handwriting/writing/drawing_engine.py`, `src/myo_handwriting/writing/pen_art.py`
@@ -90,7 +89,7 @@ This project was engineered across seven progressive stages, moving from musculo
 - **Modules:** `src/myo_handwriting/pen/pen_scene.py`, `src/myo_handwriting/pen/pen_controller.py`, `src/myo_handwriting/writing/stroke_pacing.py`
 - Built a standalone, lightweight arm-free MuJoCo scene (`18 g` multi-part 3D pen on a `freejoint`, `NIB_RADIUS = 1.2 mm`, and a `nib_touch` contact sensor) to achieve high-precision full-page writing without arm workspace bottlenecks.
 - Modeled natural right-handed pen posture in `HumanGripPostureModel`—combining forearm pivot azimuth sweep, velocity lead/drag tilt, pen-lift pitch transitions, and 7.1–8.9 Hz physiological micro-tremor—driven by a 6-DOF Cartesian impedance wrench controller (`HumanPenImpedanceController`) with Gaussian-smoothed velocity/acceleration feedforward.
-- Engineered closed-loop `StrokePacer` (`--pacing adaptive`, default): the pen pauses target advancement whenever contact force drops to $f_n \le 0.05\text{ N}$ or planar tracking lag exceeds `1.0 mm`, and resumes once contact exceeds `0.05 N` and nib error settles within `0.4 mm` (hysteresis).
+- Engineered closed-loop `StrokePacer` (`--pacing adaptive`, default): the pen pauses target advancement whenever normal contact force drops to `<= 0.05 N` or planar tracking lag exceeds `1.0 mm`, and resumes once contact exceeds `0.05 N` and nib error settles within `0.4 mm` (hysteresis).
 
 ### Stage 7 — Physical Ink Rendering, Interactive Live Viewers & Packaging
 - **Modules:** `src/myo_handwriting/cli/run_pen.py`, `src/myo_handwriting/cli/run_writing.py`, `src/myo_handwriting/pen/live_pen_view.py`
