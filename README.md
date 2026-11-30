@@ -1,6 +1,6 @@
 <div align="center">
 
-# Myo-Handwriting
+# 🖋️ Myo-Handwriting
 
 ### *Where language models pick up the pen.*
 
