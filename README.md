@@ -18,6 +18,8 @@
   <img src="assets/images/hero_demo.gif" alt="Autonomous 6-DOF MuJoCo pen reading a printed question and writing the step-by-step solution" width="960" />
 </p>
 
+> **Not a GenAI video.** Every frame above is a direct virtual-camera recording from a real-time 500 Hz **MuJoCo** rigid-body physics simulation—no video generation or diffusion model is used. The LLM only plans the reasoning in text; a physical 6-DOF pen applies real forces and deposits ink onto the A4 surface only when nib-to-paper contact exceeds `0.05 N`, enabling arbitrary 3D camera angles and distances at near-zero cost.
+
 `myo-handwriting` bridges cognitive reasoning, neural handwriting synthesis, and contact-rich rigid-body physics in a single end-to-end pipeline. Given a math equation, word problem, multi-page question booklet, or sketching prompt, the system solves or plans the page via symbolic math (`SymPy`) and/or LLMs (`PenBrain`), synthesizes writer-consistent glyph strokes with a GPU-trained Conditional Variational Autoencoder (`NeuralAllographCVAE`), times the strokes at 500 Hz using human motor-control laws, and physically writes ink onto an A4 sheet inside **MuJoCo**—either with an **arm-free 6-DOF human-grip pen** (`run_pen.py`) or a **biomechanical MyoArm + MyoHand musculoskeletal model** (`run_writing.py`).
 
 ---
