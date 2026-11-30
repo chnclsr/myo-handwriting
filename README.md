@@ -15,7 +15,7 @@
 </div>
 
 <p align="center">
-  <img src="assets/images/hero_demo.gif" alt="Autonomous 6-DOF MuJoCo pen reading a printed question and writing the step-by-step solution" width="840" />
+  <img src="assets/images/hero_demo.gif" alt="Autonomous 6-DOF MuJoCo pen reading a printed question and writing the step-by-step solution" width="960" />
 </p>
 
 `myo-handwriting` bridges cognitive reasoning, neural handwriting synthesis, and contact-rich rigid-body physics in a single end-to-end pipeline. Given a math equation, word problem, multi-page question booklet, or sketching prompt, the system solves or plans the page via symbolic math (`SymPy`) and/or LLMs (`PenBrain`), synthesizes writer-consistent glyph strokes with a GPU-trained Conditional Variational Autoencoder (`NeuralAllographCVAE`), times the strokes at 500 Hz using human motor-control laws, and physically writes ink onto an A4 sheet inside **MuJoCo**—either with an **arm-free 6-DOF human-grip pen** (`run_pen.py`) or a **biomechanical MyoArm + MyoHand musculoskeletal model** (`run_writing.py`).
