@@ -353,6 +353,25 @@ _TURKISH_DIACRITICS: dict[str, tuple[str, list[tuple[np.ndarray, tuple[int, ...]
     "Ü": ("U", [_g_entry([(0.28, 1.10), (0.32, 1.10)]), _g_entry([(0.52, 1.10), (0.56, 1.10)])]),
 }
 
+_EXTRA_GLYPHS: dict[str, tuple[float, list[tuple[np.ndarray, tuple[int, ...], float]]]] = {
+    "^": (0.56, [_g_entry([(0.12, 0.72), (0.28, 0.96), (0.44, 0.72)], cusps=(1,))]),
+    "~": (0.72, [_g_entry([(0.08, 0.42), (0.24, 0.56), (0.48, 0.34), (0.64, 0.48)])]),
+    "≈": (0.76, [
+        _g_entry([(0.08, 0.54), (0.24, 0.66), (0.50, 0.46), (0.68, 0.58)]),
+        _g_entry([(0.08, 0.30), (0.24, 0.42), (0.50, 0.22), (0.68, 0.34)]),
+    ]),
+    "%": (0.86, [
+        _g_entry([(0.20, 0.86), (0.10, 0.80), (0.12, 0.68), (0.24, 0.66), (0.30, 0.78), (0.20, 0.86)]),
+        _g_entry([(0.70, 0.90), (0.18, 0.04)]),
+        _g_entry([(0.66, 0.28), (0.56, 0.22), (0.58, 0.10), (0.70, 0.08), (0.76, 0.20), (0.66, 0.28)]),
+    ]),
+    "'": (0.26, [_g_entry([(0.14, 0.96), (0.10, 0.72)])]),
+    "′": (0.26, [_g_entry([(0.16, 0.98), (0.08, 0.70)])]),
+    "_": (0.64, [_g_entry([(0.08, 0.02), (0.56, 0.02)])]),
+}
+
+_SUPERSCRIPT_DIGITS = {"⁰": "0", "¹": "1", "²": "2", "³": "3", "⁴": "4", "⁵": "5", "⁶": "6", "⁷": "7", "⁸": "8", "⁹": "9"}
+
 _SYMBOL_ALIASES = {
     "cdot": "·",
     "pm": "±",
@@ -363,6 +382,7 @@ _SYMBOL_ALIASES = {
     "ge": "≥",
     "geq": "≥",
     "neq": "≠",
+    "approx": "≈",
     "to": "→",
     "rightarrow": "→",
     "implies": "⇒",
@@ -397,6 +417,15 @@ class HumanStyleAllographProvider(AllographProvider):
             return _RAW_GLYPHS[";"]
         if sym in _RAW_GLYPHS:
             return _RAW_GLYPHS[sym]
+        if sym in _EXTRA_GLYPHS:
+            return _EXTRA_GLYPHS[sym]
+        if sym in _SUPERSCRIPT_DIGITS:
+            w, base_strokes = _RAW_GLYPHS[_SUPERSCRIPT_DIGITS[sym]]
+            sup_strokes = [
+                (pts * np.array([0.55, 0.55]) + np.array([0.04, 0.52]), cusps, spd)
+                for pts, cusps, spd in base_strokes
+            ]
+            return w * 0.60, sup_strokes
         if sym == "ı":
             # Dotless lowercase i: only the stem stroke
             w, strokes = _RAW_GLYPHS["i"]
