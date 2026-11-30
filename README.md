@@ -9,9 +9,9 @@
 **Physics-based MuJoCo handwriting, mathematical problem-solving, and freehand sketching simulator.**
 
 <p align="center">
-  <img src="assets/images/hero_demo.gif" alt="Autonomous 6-DOF MuJoCo pen solving and graphing a cubic equation" width="800" />
+  <img src="assets/images/hero_demo.gif" alt="Autonomous 6-DOF MuJoCo pen reading a printed question and writing the step-by-step solution" width="800" />
   <br />
-  <em>Closed-loop 500 Hz MuJoCo physical pen solving <code>(x − 3)(x − 2)(x − 1) = 0</code>, boxing the roots, and plotting the cubic curve (5× playback).</em>
+  <em>Closed-loop 500 Hz MuJoCo physical pen reading a printed word problem and writing the step-by-step solution with contact-gated ink (2.5× playback).</em>
 </p>
 
 `myo-handwriting` bridges cognitive reasoning, neural handwriting synthesis, and contact-rich rigid-body physics in a single end-to-end pipeline. Given a math equation, word problem, multi-page question booklet, or sketching prompt, the system solves or plans the page via symbolic math (`SymPy`) and/or LLMs (`PenBrain`), synthesizes writer-consistent glyph strokes with a GPU-trained Conditional Variational Autoencoder (`NeuralAllographCVAE`), times the strokes at 500 Hz using human motor-control laws, and physically writes ink onto an A4 sheet inside **MuJoCo**—either with an **arm-free 6-DOF human-grip pen** (`run_pen.py`) or a **biomechanical MyoArm + MyoHand musculoskeletal model** (`run_writing.py`).
