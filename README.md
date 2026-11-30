@@ -14,9 +14,9 @@ Physics-based MuJoCo handwriting, mathematical problem-solving, and freehand ske
 
 ### Sample Renders & Physical Ink
 
-| Cubic Equation & Graph (`run_pen.py`) | Freehand Rocket Sketch (`run_pen.py`) |
+| Word Problem Solving (`run_pen.py`) | Probability Proof — Physical Ink |
 | :---: | :---: |
-| ![Cubic equation solution and graph](assets/images/math_solve_graph.png) | ![Rocket freehand sketch](assets/images/rocket_sketch.png) |
+| ![Word problem solving in MuJoCo](assets/images/pump_word_problem.png) | ![Probability step-by-step ink output](assets/images/probability_ink.png) |
 
 | Full Handwritten Poisson Proof (Physical Ink) | Biomechanical MyoArm + MyoHand Grip (`run_writing.py`) |
 | :---: | :---: |
@@ -24,8 +24,8 @@ Physics-based MuJoCo handwriting, mathematical problem-solving, and freehand ske
 
 ### Demo Videos
 
-- [Cubic Roots & Graph Solve (MP4)](assets/videos/cubic_solve_and_graph.mp4)
-- [Autonomous Rocket Sketch (MP4)](assets/videos/rocket_sketch.mp4)
+- [Word Problem Step-by-Step Solve (MP4)](assets/videos/word_problem_solve.mp4)
+- [Adaptive Pen Writing Demo (MP4)](assets/videos/adaptive_pen_demo.mp4)
 - [Biomechanical MyoHand Writing Simulation (MP4)](assets/videos/handwriting_myohand.mp4)
 
 ## Features
@@ -34,7 +34,7 @@ Physics-based MuJoCo handwriting, mathematical problem-solving, and freehand ske
   - **Arm-free 6-DOF pen** (`src/myo_handwriting/pen/`): 18 g freejoint pen with human grip tilt, micro-tremor, contact-force ink deposition (`fn > 0.05 N`), adaptive stroke pacing, and interactive 2D/3D live viewers (`--live`, `--live-3d`).
   - **Biomechanical MyoHand** (`src/myo_handwriting/myohand/`): MyoArm + MyoHand coupled-Jacobian tripod IK controller with muscle activation tendon visualization.
 - **Cognitive Problem Solving** (`src/myo_handwriting/brain/`):
-  - Solves equations, calculus, probability/statistics, geometry, and plotting prompts in English and Turkish.
+  - Solves equations, calculus, probability/statistics, geometry, and plotting prompts from natural language.
   - Supports offline symbolic solving (`sympy`), Mistral Vibe CLI, Ollama, and OpenAI-compatible LLM endpoints.
 - **Neural & Procedural Allographs** (`src/myo_handwriting/writing/`):
   - Pretrained `NeuralAllographCVAE` (`models/neural_allograph.pt`) covering 110 Latin, Greek, and mathematical symbols with configurable writer style variation (`--style auto|neural|procedural`, `--style-temp`).

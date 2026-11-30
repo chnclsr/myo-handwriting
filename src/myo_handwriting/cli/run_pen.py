@@ -30,7 +30,7 @@ _TR_SLUG_MAP = str.maketrans("çÇğĞıİöÖşŞüÜ²³−", "cCgGiIoOsSuU23-
 
 
 def _slugify_task(text: str, max_len: int = 44) -> str:
-    """Convert an arbitrary Turkish/English task description into a safe filename slug."""
+    """Convert a task description into a safe ASCII filename slug."""
     s = (text or "").translate(_TR_SLUG_MAP).lower()
     s = re.sub(r"\^(\d+)", r"\1", s)
     s = s.replace("=", "_eq_").replace("+", "_plus_")
@@ -513,7 +513,7 @@ def run_pen_simulation(
         resolved_out_video = str(out_video).strip()
     video_path = resolved_out_video if os.path.isabs(resolved_out_video) else os.path.join(out_dir, resolved_out_video)
     frame_dt = 1.0 / 30.0
-    live_title = f"MuJoCo · Canlı kamera · {page_number}/{page_count} · {camera}"
+    live_title = f"MuJoCo · Live camera · {page_number}/{page_count} · {camera}"
     mid_step = n_steps // 2
     mid_saved = False
     final_frame: np.ndarray | None = None

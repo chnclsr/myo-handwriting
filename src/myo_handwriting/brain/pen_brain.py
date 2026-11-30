@@ -706,7 +706,7 @@ class PenBrain:
                 brain_source="offline-write",
             )
 
-        # 2. Function plot or math problem (checked before generic drawing presets so "sin(x) çiz" plots mathematically)
+        # 2. Function plot or math problem (checked before generic drawing presets so "plot sin(x)" plots mathematically)
         if _looks_like_math_prompt(raw):
             try:
                 sol: SolutionPlan = solve_math_problem(raw, include_diagram=include_diagram)
@@ -722,7 +722,7 @@ class PenBrain:
             except Exception:
                 pass
 
-        # 3. Built-in drawing presets ("ev çiz", "birim çember çiz", "draw cube")
+        # 3. Built-in drawing presets (e.g., "draw house", "sketch unit circle", "draw cube")
         draw_intent = bool(re.search(r"(?:[cç]iz|draw|sketch)", low))
         if draw_intent:
             padded_low = f" {low} "

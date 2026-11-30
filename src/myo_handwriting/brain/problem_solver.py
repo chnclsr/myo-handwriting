@@ -175,10 +175,10 @@ def _turkish_lower(s: str) -> str:
 
 
 def _normalize_input(problem_str: str) -> str:
-    """Trim whitespace, normalize Unicode math shorthands, and strip Turkish/English prefixes."""
+    """Trim whitespace, normalize Unicode math shorthands, and strip command prefixes."""
     s = problem_str.strip()
     s = s.replace("\u2212", "-").replace("²", "^2").replace("³", "^3")
-    # Strip command prefixes such as "coz:", "çöz:", "solve:", "hesapla:", "bul:", "find:"
+    # Strip command prefixes such as "solve:", "find:", "calculate:"
     for _ in range(3):
         s_low = _turkish_lower(s)
         m_col = _PREFIX_COLON_RE.match(s_low)

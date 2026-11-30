@@ -18,10 +18,9 @@ dist/
 .env
 .env.*
 
-# Simulator logs, scratch directories & generated outputs
+# Simulator logs & generated outputs
 MUJOCO_LOG.TXT
 runs/
-deneme.xt/
 /*.mp4
 /*.png
 

@@ -61,7 +61,7 @@ class LivePenView:
 
     def wait_until_closed(self) -> None:
         if self.root is not None:
-            self.root.title("MuJoCo · Sayfa tamamlandı")
+            self.root.title("MuJoCo · Page complete")
             self.root.mainloop()
 
     def close(self) -> None:
@@ -98,24 +98,24 @@ class _ControlPanel:
             self.root = None
             return
         root = self.root
-        root.title("Kalem Kontrol")
+        root.title("Pen Controls")
         root.attributes("-topmost", True)
         root.resizable(False, False)
         root.protocol("WM_DELETE_WINDOW", lambda: None)  # keep panel until simulation ends
 
-        tk.Label(root, text="Canlı Ders Kontrolü", font=("Segoe UI", 10, "bold")).pack(pady=(6, 2))
+        tk.Label(root, text="Live Session Controls", font=("Segoe UI", 10, "bold")).pack(pady=(6, 2))
         self._speed_label = tk.Label(root, text="", font=("Segoe UI", 11))
         self._speed_label.pack()
         row = tk.Frame(root)
         row.pack(pady=4)
-        tk.Button(row, text="− Yavaş", width=8, command=lambda: self.scene.step_speed(1 / 1.25)).pack(side="left", padx=2)
+        tk.Button(row, text="− Slower", width=8, command=lambda: self.scene.step_speed(1 / 1.25)).pack(side="left", padx=2)
         tk.Button(row, text="1×", width=4, command=lambda: self.scene.set_speed(1.0)).pack(side="left", padx=2)
-        tk.Button(row, text="+ Hızlı", width=8, command=lambda: self.scene.step_speed(1.25)).pack(side="left", padx=2)
-        self._hide_button = tk.Button(root, text="Kalemi Gizle", width=24, command=self.scene.toggle_pen)
+        tk.Button(row, text="+ Faster", width=8, command=lambda: self.scene.step_speed(1.25)).pack(side="left", padx=2)
+        self._hide_button = tk.Button(root, text="Hide Pen", width=24, command=self.scene.toggle_pen)
         self._hide_button.pack(pady=4)
         tk.Label(
             root,
-            text="Tuşlar (MuJoCo penceresinde):\n+ / − hız · 1-9 direkt hız · H kalemi gizle/göster",
+            text="Hotkeys (in MuJoCo window):\n+ / − speed · 1-9 direct speed · H toggle pen",
             font=("Segoe UI", 8), fg="#555555", justify="center",
         ).pack(padx=8, pady=(0, 6))
         self._refresh()
@@ -131,9 +131,9 @@ class _ControlPanel:
                     pass
             return
         try:
-            self._speed_label.configure(text=f"Hız: {round(self.scene.speed, 2):g}×")
+            self._speed_label.configure(text=f"Speed: {round(self.scene.speed, 2):g}×")
             self._hide_button.configure(
-                text="Kalemi Göster" if self.scene.pen_hidden else "Kalemi Gizle"
+                text="Show Pen" if self.scene.pen_hidden else "Hide Pen"
             )
         except Exception:
             pass
