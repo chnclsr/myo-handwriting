@@ -1,4 +1,10 @@
+<div align="center">
+
 # Myo-Handwriting
+
+### *Where language models pick up the pen.*
+
+**From tokens to torque — LLMs controlling a physical pen on a 500 Hz MuJoCo whiteboard.**
 
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776ab?style=flat-square&logo=python&logoColor=white)](https://www.python.org/)
 [![MuJoCo 3](https://img.shields.io/badge/Physics-MuJoCo%203-2d3142?style=flat-square)](https://github.com/google-deepmind/mujoco)
@@ -6,7 +12,7 @@
 [![PyTorch](https://img.shields.io/badge/Neural%20Allographs-PyTorch-ee4c2c?style=flat-square&logo=pytorch&logoColor=white)](https://github.com/pytorch/pytorch)
 [![Control Rate](https://img.shields.io/badge/Simulation-500%20Hz%20Closed--Loop-4f5d75?style=flat-square)](#step-by-step-engineering-walkthrough)
 
-**Physics-based MuJoCo handwriting, mathematical problem-solving, and freehand sketching simulator.**
+</div>
 
 <p align="center">
   <img src="assets/images/hero_demo.gif" alt="Autonomous 6-DOF MuJoCo pen reading a printed question and writing the step-by-step solution" width="800" />
