@@ -11,15 +11,19 @@ __pycache__/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+build/
+dist/
 
 # Secrets & local environment
 .env
 .env.*
 
-# Simulator logs & generated outputs
+# Simulator logs, scratch directories & generated outputs
 MUJOCO_LOG.TXT
 runs/
-*.mp4
+deneme.xt/
+/*.mp4
+/*.png
 
 # OS & editor files
 .DS_Store

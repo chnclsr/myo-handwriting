@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "myo-handwriting"
+version = "0.1.0"
+description = "Physics-based MuJoCo handwriting, mathematical problem-solving, and freehand sketching simulator."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "mujoco>=3.0.0",
+    "myo-sim>=0.2.0",
+    "MyoSuite>=3.0.0",
+    "numpy>=2.0.0",
+    "scipy>=1.14.0",
+    "sympy>=1.13.0",
+    "osqp>=0.6.7",
+    "torch>=2.4.0",
+    "pillow>=10.0.0",
+    "imageio>=2.34.0",
+    "imageio-ffmpeg>=0.5.0",
+    "requests>=2.31.0",
+]
+
+[project.scripts]
+myo-pen = "myo_handwriting.cli.run_pen:main"
+myo-writing = "myo_handwriting.cli.run_writing:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
