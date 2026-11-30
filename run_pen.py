@@ -3,6 +3,7 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import json
+import math
 import os
 import re
 import sys
@@ -289,6 +290,7 @@ def run_pen_simulation(
     camera: str = "reader_cam",
     paper_style: str = "auto",
     pacing: str = "adaptive",
+    play_speed: float = 1.0,
     page_number: int = 1,
     page_count: int = 1,
     live_view: LivePenView | None = None,
@@ -331,6 +333,8 @@ def run_pen_simulation(
     dt = float(model.opt.timestep)
     if pacing not in ("adaptive", "fixed"):
         raise ValueError(f"Unknown pen pacing mode: {pacing}")
+    if play_speed <= 0.0:
+        raise ValueError("Playback speed must be a positive multiplier.")
     pacer = StrokePacer(dt) if pacing == "adaptive" else None
     rng = np.random.default_rng(seed)
     composer = PageComposer(paper_pos=paper_pos, dt=dt, provider=provider, seed=seed)
@@ -464,6 +468,7 @@ def run_pen_simulation(
     tex_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_TEXTURE, "paper_tex")
     tex_w, tex_h = int(model.tex_width[tex_id]), int(model.tex_height[tex_id])
     tex_adr = int(model.tex_adr[tex_id])
+    tex_view = model.tex_data[tex_adr : tex_adr + tex_w * tex_h * 3].reshape(tex_h, tex_w, 3)
     canvas_w, canvas_h = tex_w * 2, tex_h * 2
 
     white_surface = resolved_paper_style in ("booklet", "whiteboard")
@@ -505,7 +510,7 @@ def run_pen_simulation(
     else:
         resolved_out_video = str(out_video).strip()
     video_path = resolved_out_video if os.path.isabs(resolved_out_video) else os.path.join(out_dir, resolved_out_video)
-    render_every = max(1, int(round(1.0 / (30.0 * dt))))
+    frame_dt = 1.0 / 30.0
     live_title = f"MuJoCo · Canlı kamera · {page_number}/{page_count} · {camera}"
     mid_step = n_steps // 2
     mid_saved = False
@@ -529,7 +534,8 @@ def run_pen_simulation(
     tick = 0
     holding = False
     down_ticks = 0
-    paper_texture_dirty = True
+    paper_full_dirty = True
+    dirty_box: list[int] | None = None
     live_display = live_scene if live_scene is not None else live_view
     try:
         if render_video or live_view is not None:
@@ -540,6 +546,9 @@ def run_pen_simulation(
         if live_scene is not None:
             live_scene.begin_page(model, data, paper_pos)
         live_start = time.monotonic()
+        current_speed = float(live_scene.speed if live_scene is not None else play_speed)
+        playback_t = 0.0
+        next_frame_t = 0.0
         while True:
             if step == n_steps:
                 if sketch is None or sketch.completed_passes == 3:
@@ -567,7 +576,11 @@ def run_pen_simulation(
                 n_steps = len(traj.targets)
                 vels, accs, vel_norms, near_pause_event = motion_inputs(traj)
                 step = 0
-                live_start = time.monotonic() - tick * dt
+                live_start = time.monotonic() - playback_t
+
+            if live_scene is not None and live_scene.speed != current_speed:
+                current_speed = live_scene.speed
+                print(f"[speed] {round(current_speed, 2):g}x", flush=True)
 
             pen_down = bool(traj.pen_down[step])
             is_paused = (not pen_down) and (vel_norms[step] < 1e-4 or bool(near_pause_event[step]))
@@ -595,7 +608,10 @@ def run_pen_simulation(
                 and not holding
                 and step > 0
                 and traj.pen_down[step - 1]
-                and np.linalg.norm(traj.targets[step, :2] - traj.targets[step - 1, :2]) > 1e-7
+                and math.hypot(
+                    float(traj.targets[step, 0] - traj.targets[step - 1, 0]),
+                    float(traj.targets[step, 1] - traj.targets[step - 1, 1]),
+                ) > 1e-7
             )
             if is_active_stroke:
                 active_down_steps += 1
@@ -608,7 +624,6 @@ def run_pen_simulation(
 
             # Physical contact ink deposition ONLY from genuine MuJoCo nib-to-paper contact
             if touching and fn > INK_FORCE_N:
-                paper_texture_dirty = True
                 if pen_down:
                     max_hover_drag_mm = _flush_hover_run(cur_hover_run, max_hover_drag_mm)
                     down_contacts_fn += 1
@@ -619,22 +634,53 @@ def run_pen_simulation(
 
                 px_coord = _world_to_pixel(cpos[:2], paper_pos, paper_half, canvas_w, canvas_h)
                 width_px = max(3, int(round(3.6 + 1.8 * min(fn, 1.5))))
-                shade = int(np.clip(round(12.0 * min(fn, 1.2)), 0, 14))
+                shade = max(0, min(14, int(round(12.0 * min(fn, 1.2)))))
                 ink_rgb = (24 - shade // 2, 44 - shade // 2, 124 - shade)
-                if prev_px is not None and np.hypot(px_coord[0] - prev_px[0], px_coord[1] - prev_px[1]) < 40.0:
+                connected = prev_px is not None and math.hypot(px_coord[0] - prev_px[0], px_coord[1] - prev_px[1]) < 40.0
+                if connected:
                     draw.line([prev_px, px_coord], fill=ink_rgb, width=width_px)
                     r = width_px * 0.45
                     draw.ellipse([px_coord[0] - r, px_coord[1] - r, px_coord[0] + r, px_coord[1] + r], fill=ink_rgb)
                 else:
                     r = max(2.0, width_px * 0.5)
                     draw.ellipse([px_coord[0] - r, px_coord[1] - r, px_coord[0] + r, px_coord[1] + r], fill=ink_rgb)
+                pad = max(width_px, r) + 4.0
+                if connected and prev_px is not None:
+                    cx0 = min(prev_px[0], px_coord[0]) - pad
+                    cy0 = min(prev_px[1], px_coord[1]) - pad
+                    cx1 = max(prev_px[0], px_coord[0]) + pad
+                    cy1 = max(prev_px[1], px_coord[1]) + pad
+                else:
+                    cx0 = px_coord[0] - pad
+                    cy0 = px_coord[1] - pad
+                    cx1 = px_coord[0] + pad
+                    cy1 = px_coord[1] + pad
+                tx0 = max(0, int(cx0 // 2))
+                ty0 = max(0, int(cy0 // 2))
+                tx1 = min(tex_w, int(cx1 // 2) + 2)
+                ty1 = min(tex_h, int(cy1 // 2) + 2)
+                if tx1 > tx0 and ty1 > ty0:
+                    if dirty_box is None:
+                        dirty_box = [tx0, ty0, tx1, ty1]
+                    else:
+                        if tx0 < dirty_box[0]:
+                            dirty_box[0] = tx0
+                        if ty0 < dirty_box[1]:
+                            dirty_box[1] = ty0
+                        if tx1 > dirty_box[2]:
+                            dirty_box[2] = tx1
+                        if ty1 > dirty_box[3]:
+                            dirty_box[3] = ty1
                 prev_px = px_coord
             else:
                 max_hover_drag_mm = _flush_hover_run(cur_hover_run, max_hover_drag_mm)
                 prev_px = None
 
             tip_pos = data.site_xpos[ctrl.s_pen_tip]
-            xy_error_m = float(np.linalg.norm(tip_pos[:2] - traj.targets[step, :2]))
+            xy_error_m = math.hypot(
+                float(tip_pos[0] - traj.targets[step, 0]),
+                float(tip_pos[1] - traj.targets[step, 1]),
+            )
             if pen_down:
                 down_ticks += 1
                 tip_errors.append(xy_error_m)
@@ -642,13 +688,25 @@ def run_pen_simulation(
             holding = pacer.needs_hold(step, pen_down, xy_error_m, fn) if pacer else False
             last_tick = step == n_steps - 1 and not holding
 
-            if (renderer is not None or live_scene is not None) and (tick % render_every == 0 or last_tick):
-                if paper_texture_dirty:
+            if (renderer is not None or live_scene is not None) and (playback_t >= next_frame_t - 1e-9 or last_tick):
+                texture_updated = False
+                if paper_full_dirty:
                     tex_img = paper_canvas.resize((tex_w, tex_h), Image.Resampling.BILINEAR)
-                    arr = np.asarray(tex_img, dtype=np.uint8)
-                    model.tex_data[tex_adr : tex_adr + tex_w * tex_h * 3] = arr.reshape(-1)
-                    if renderer is not None:
-                        mujoco.mjr_uploadTexture(model, renderer._mjr_context, tex_id)
+                    tex_view[:] = np.asarray(tex_img, dtype=np.uint8)
+                    paper_full_dirty = False
+                    dirty_box = None
+                    texture_updated = True
+                elif dirty_box is not None:
+                    tx0, ty0, tx1, ty1 = dirty_box
+                    tex_patch = paper_canvas.crop((tx0 * 2, ty0 * 2, tx1 * 2, ty1 * 2)).resize(
+                        (tx1 - tx0, ty1 - ty0), Image.Resampling.BILINEAR
+                    )
+                    tex_view[ty0:ty1, tx0:tx1] = np.asarray(tex_patch, dtype=np.uint8)
+                    dirty_box = None
+                    texture_updated = True
+
+                if texture_updated and renderer is not None:
+                    mujoco.mjr_uploadTexture(model, renderer._mjr_context, tex_id)
 
                 if renderer is not None:
                     if is_follow_cam and follow_offset is not None and int(model.cam_mode[cam_id]) == 0:
@@ -668,13 +726,20 @@ def run_pen_simulation(
                         live_view.show(frame, live_title)
 
                 if live_scene is not None:
-                    live_scene.show(tex_id if paper_texture_dirty else None)
-                paper_texture_dirty = False
+                    live_scene.show(tex_id if texture_updated else None)
+
+                while next_frame_t <= playback_t + 1e-9:
+                    next_frame_t += frame_dt
+
                 if live_display is not None:
-                    remaining = live_start + tick * dt - time.monotonic()
+                    now = time.monotonic()
+                    remaining = live_start + playback_t - now
                     if remaining > 0:
                         time.sleep(remaining)
+                    elif remaining < -0.1:
+                        live_start = now - playback_t
 
+            playback_t += dt / current_speed
             tick += 1
             if not holding:
                 step += 1
@@ -761,6 +826,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     live_modes.add_argument("--live-3d", action="store_true", help="Explore the live MuJoCo scene with a mouse-controlled camera.")
     parser.add_argument("--no-video", action="store_true", help="Skip saving an MP4.")
     parser.add_argument("--pacing", choices=["adaptive", "fixed"], default="adaptive", help="Pen stroke timing: wait for nib feedback or follow the original schedule.")
+    parser.add_argument("--speed", type=float, default=1.0, help="Playback and video speed multiplier (e.g. 2 = pen writes twice as fast).")
     parser.add_argument("--seed", type=int, default=42, help="Random seed for handwriting & posture variation.")
     parser.add_argument("--out-dir", type=str, default=None, help="Output directory for video and PNG artifacts.")
     parser.add_argument(
@@ -824,7 +890,7 @@ def run_pen_cli(args: argparse.Namespace, parser: argparse.ArgumentParser) -> No
         questions = [args.ask if args.ask is not None else args.problem]
 
     live_view = LivePenView() if args.live else None
-    live_scene = LivePenScene() if args.live_3d else None
+    live_scene = LivePenScene(initial_speed=args.speed) if args.live_3d else None
     try:
         for number, question in enumerate(questions, start=1):
             directory = args.out_dir
@@ -841,6 +907,7 @@ def run_pen_cli(args: argparse.Namespace, parser: argparse.ArgumentParser) -> No
                     out_video=args.out_video, style_mode=args.style, style_temp=args.style_temp,
                     llm_url=args.llm_url, llm_model=args.llm_model, llm_key=args.llm_key,
                     camera=args.camera or "reader_cam", paper_style=args.paper_style, pacing=args.pacing,
+                    play_speed=args.speed,
                     page_number=number, page_count=len(questions), live_view=live_view, live_scene=live_scene,
                 )
             except (ValueError, RuntimeError) as exc:

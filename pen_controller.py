@@ -1,23 +1,56 @@
 """Human-like 6-DOF physical pen impedance controller and posture model."""
 
+import math
 import numpy as np
 import mujoco
 from scipy.ndimage import gaussian_filter1d
 
 from pen_scene import NIB_RADIUS, pen_nominal_quat
 
+_TWO_PI = 2.0 * math.pi
+_DEG2RAD = math.pi / 180.0
+_NOM_DIR_NORM = math.hypot(0.24, -0.57)
+_NOM_DIR_X = 0.24 / _NOM_DIR_NORM
+_NOM_DIR_Y = -0.57 / _NOM_DIR_NORM
+_RAD_8_8 = 8.8 * _DEG2RAD
+_RAD_18_0 = 18.0 * _DEG2RAD
+_RAD_4_2 = 4.2 * _DEG2RAD
+_RAD_2_8 = 2.8 * _DEG2RAD
+_RAD_2_6 = 2.6 * _DEG2RAD
+_RAD_1_8 = 1.8 * _DEG2RAD
+_RAD_5_0 = 5.0 * _DEG2RAD
+_RAD_1_1 = 1.1 * _DEG2RAD
+_RAD_2_2 = 2.2 * _DEG2RAD
+_RAD_1_6 = 1.6 * _DEG2RAD
+_RAD_2_0 = 2.0 * _DEG2RAD
+_RAD_0_38 = 0.38 * _DEG2RAD
+_RAD_0_36 = 0.36 * _DEG2RAD
+_RAD_0_32 = 0.32 * _DEG2RAD
+
+
+def _cross3(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """Fast 3D cross product avoiding NumPy's general-purpose axis-normalization overhead."""
+    return np.array(
+        [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ],
+        dtype=float,
+    )
+
 
 def _quat_from_rotvec(rotvec: np.ndarray) -> np.ndarray:
     """Convert a 3D rotation vector (axis * angle) into unit quaternion (w, x, y, z)."""
-    theta = float(np.linalg.norm(rotvec))
+    rx, ry, rz = float(rotvec[0]), float(rotvec[1]), float(rotvec[2])
+    theta = math.sqrt(rx * rx + ry * ry + rz * rz)
     if theta < 1e-12:
-        half = 0.5 * rotvec
-        q = np.array([1.0, half[0], half[1], half[2]], dtype=float)
-        return q / np.linalg.norm(q)
+        hx, hy, hz = 0.5 * rx, 0.5 * ry, 0.5 * rz
+        inv = 1.0 / math.sqrt(1.0 + hx * hx + hy * hy + hz * hz)
+        return np.array([inv, hx * inv, hy * inv, hz * inv], dtype=float)
     half_theta = 0.5 * theta
-    axis = rotvec / theta
-    s = float(np.sin(half_theta))
-    return np.array([np.cos(half_theta), axis[0] * s, axis[1] * s, axis[2] * s], dtype=float)
+    s = math.sin(half_theta) / theta
+    return np.array([math.cos(half_theta), rx * s, ry * s, rz * s], dtype=float)
 
 
 def compute_trajectory_derivatives(targets: np.ndarray, dt: float) -> tuple[np.ndarray, np.ndarray]:
@@ -94,50 +127,65 @@ class HumanGripPostureModel:
         target_force_n: float,
         t_sec: float,
     ) -> tuple[float, float, float]:
-        v_tp = self.pivot_xy - np.asarray(tip_pos[:2], dtype=float)
-        reach = float(np.hypot(v_tp[0], v_tp[1]))
-        az_cur = float(np.arctan2(v_tp[1], v_tp[0]))
-        d_az = float(np.arctan2(np.sin(az_cur - self.nom_az), np.cos(az_cur - self.nom_az)))
+        vx_tp = float(self.pivot_xy[0]) - float(tip_pos[0])
+        vy_tp = float(self.pivot_xy[1]) - float(tip_pos[1])
+        reach = math.hypot(vx_tp, vy_tp)
+        az_cur = math.atan2(vy_tp, vx_tp)
+        diff_az = az_cur - self.nom_az
+        d_az = math.atan2(math.sin(diff_az), math.cos(diff_az))
 
         # 1. Virtual right-handed forearm/wrist pivot azimuth & reach pitch sweep
-        az_arm = np.deg2rad(8.8) * float(np.tanh(d_az / np.deg2rad(18.0)))
-        pitch_arm = np.deg2rad(4.2) * float(np.tanh((reach - self.nom_reach) / 0.075))
+        az_arm = _RAD_8_8 * math.tanh(d_az / _RAD_18_0)
+        pitch_arm = _RAD_4_2 * math.tanh((reach - self.nom_reach) / 0.075)
 
         # 2. Stroke velocity lead/drag micro-tilt along and across barrel XY lean
-        nom_dir = np.array([0.24, -0.57], dtype=float)
-        nom_dir /= np.linalg.norm(nom_dir)
-        c_az, s_az = float(np.cos(az_arm)), float(np.sin(az_arm))
-        u_back = np.array([c_az * nom_dir[0] - s_az * nom_dir[1], s_az * nom_dir[0] + c_az * nom_dir[1]])
-        u_right = np.array([-u_back[1], u_back[0]], dtype=float)
+        c_az, s_az = math.cos(az_arm), math.sin(az_arm)
+        ub_x = c_az * _NOM_DIR_X - s_az * _NOM_DIR_Y
+        ub_y = s_az * _NOM_DIR_X + c_az * _NOM_DIR_Y
+        ur_x = -ub_y
+        ur_y = ub_x
 
-        v_xy = np.asarray(tip_vel[:2], dtype=float) * (1.0 if pen_down else 0.35)
-        v_along = float(np.dot(v_xy, u_back))
-        v_perp = float(np.dot(v_xy, u_right))
-        pitch_vel = np.deg2rad(2.8) * float(np.tanh(v_along / 0.06))
-        roll_vel = np.deg2rad(2.6) * float(np.tanh(v_perp / 0.06))
-        az_vel = np.deg2rad(1.8) * float(np.tanh(v_perp / 0.08))
+        v_scale = 1.0 if pen_down else 0.35
+        vx = float(tip_vel[0]) * v_scale
+        vy = float(tip_vel[1]) * v_scale
+        v_along = vx * ub_x + vy * ub_y
+        v_perp = vx * ur_x + vy * ur_y
+        pitch_vel = _RAD_2_8 * math.tanh(v_along / 0.06)
+        roll_vel = _RAD_2_6 * math.tanh(v_perp / 0.06)
+        az_vel = _RAD_1_8 * math.tanh(v_perp / 0.08)
 
         # 3. Pen-up liftoff steeper tilt (+5 deg toward vertical = negative local-X rotation) & pause sway
-        pitch_lift = -np.deg2rad(5.0) * self._lift_blend
-        pitch_press = np.deg2rad(1.1) * float(np.clip((target_force_n - 0.56) / 0.30, -1.0, 1.0)) * (
-            1.0 - self._lift_blend
-        )
+        lift = self._lift_blend
+        pitch_lift = -_RAD_5_0 * lift
+        f_ratio = (target_force_n - 0.56) / 0.30
+        if f_ratio < -1.0:
+            f_ratio = -1.0
+        elif f_ratio > 1.0:
+            f_ratio = 1.0
+        pitch_press = _RAD_1_1 * f_ratio * (1.0 - lift)
 
-        sway_az = self._pause_blend * np.deg2rad(2.2) * float(np.sin(2.0 * np.pi * 0.55 * t_sec + self._sway_phase[0]))
-        sway_pitch = self._pause_blend * np.deg2rad(1.6) * float(
-            np.sin(2.0 * np.pi * 0.85 * t_sec + self._sway_phase[1])
-        )
-        sway_roll = self._pause_blend * np.deg2rad(2.0) * float(
-            np.cos(2.0 * np.pi * 0.45 * t_sec + self._sway_phase[2])
-        )
+        pb = self._pause_blend
+        if pb > 1e-9:
+            sway_az = pb * _RAD_2_2 * math.sin(_TWO_PI * 0.55 * t_sec + float(self._sway_phase[0]))
+            sway_pitch = pb * _RAD_1_6 * math.sin(_TWO_PI * 0.85 * t_sec + float(self._sway_phase[1]))
+            sway_roll = pb * _RAD_2_0 * math.cos(_TWO_PI * 0.45 * t_sec + float(self._sway_phase[2]))
+        else:
+            sway_az = 0.0
+            sway_pitch = 0.0
+            sway_roll = 0.0
 
         # 4. Physiological 7-9 Hz micro-tremor (~0.35-0.45 deg)
-        tremor_pitch = np.deg2rad(0.38) * float(
-            0.6 * np.sin(2.0 * np.pi * self._f_tremor[0] * t_sec + self._ph_tremor[0])
-            + 0.4 * np.sin(2.0 * np.pi * self._f_tremor[1] * t_sec + self._ph_tremor[1])
+        f0, f1, f2 = float(self._f_tremor[0]), float(self._f_tremor[1]), float(self._f_tremor[2])
+        p0, p1, p2, p3 = (
+            float(self._ph_tremor[0]),
+            float(self._ph_tremor[1]),
+            float(self._ph_tremor[2]),
+            float(self._ph_tremor[3]),
         )
-        tremor_az = np.deg2rad(0.36) * float(np.sin(2.0 * np.pi * self._f_tremor[2] * t_sec + self._ph_tremor[2]))
-        tremor_roll = np.deg2rad(0.32) * float(np.cos(2.0 * np.pi * self._f_tremor[1] * t_sec + self._ph_tremor[3]))
+        t_2pi = _TWO_PI * t_sec
+        tremor_pitch = _RAD_0_38 * (0.6 * math.sin(t_2pi * f0 + p0) + 0.4 * math.sin(t_2pi * f1 + p1))
+        tremor_az = _RAD_0_36 * math.sin(t_2pi * f2 + p2)
+        tremor_roll = _RAD_0_32 * math.cos(t_2pi * f1 + p3)
 
         az_total = az_arm + az_vel + sway_az + tremor_az
         pitch_total = pitch_arm + pitch_vel + pitch_lift + pitch_press + sway_pitch + tremor_pitch
@@ -157,13 +205,17 @@ class HumanGripPostureModel:
         if self._last_t is None or t_sec <= self._last_t:
             dt_step = 0.002
         else:
-            dt_step = float(np.clip(t_sec - self._last_t, 1e-4, 0.05))
+            dt_step = t_sec - self._last_t
+            if dt_step < 1e-4:
+                dt_step = 1e-4
+            elif dt_step > 0.05:
+                dt_step = 0.05
         self._last_t = float(t_sec)
 
         lift_target = 0.0 if pen_down else 1.0
-        self._lift_blend += (1.0 - float(np.exp(-dt_step / 0.032))) * (lift_target - self._lift_blend)
+        self._lift_blend += (1.0 - math.exp(-dt_step / 0.032)) * (lift_target - self._lift_blend)
         pause_target = 1.0 if is_paused else 0.0
-        self._pause_blend += (1.0 - float(np.exp(-dt_step / 0.070))) * (pause_target - self._pause_blend)
+        self._pause_blend += (1.0 - math.exp(-dt_step / 0.070)) * (pause_target - self._pause_blend)
 
         az_tot, pitch_tot, roll_tot = self._raw_angles(tip_pos, tip_vel, pen_down, target_force_n, t_sec)
         q_raw = pen_nominal_quat(azimuth_rad=az_tot, pitch_delta_rad=pitch_tot, roll_rad=roll_tot)
@@ -173,25 +225,31 @@ class HumanGripPostureModel:
             self._omega_filt[:] = 0.0
             return self._q_filt.copy(), self._omega_filt.copy()
 
-        if float(np.dot(q_raw, self._q_filt)) < 0.0:
+        qf = self._q_filt
+        if (q_raw[0] * qf[0] + q_raw[1] * qf[1] + q_raw[2] * qf[2] + q_raw[3] * qf[3]) < 0.0:
             q_raw = -q_raw
 
         # Critically damped 2nd-order quaternion tracker (omega_n = 95 rad/s preserves 7-9 Hz tremor)
-        mujoco.mju_subQuat(self._e_local, q_raw, self._q_filt)
-        mujoco.mju_quat2Mat(self._rot_buf, self._q_filt)
+        mujoco.mju_subQuat(self._e_local, q_raw, qf)
+        mujoco.mju_quat2Mat(self._rot_buf, qf)
         R_filt = self._rot_buf.reshape(3, 3)
         e_world = R_filt @ self._e_local
 
         wn = 95.0
         alpha_q = (wn * wn) * e_world - (2.0 * wn) * self._omega_filt
-        self._omega_filt = np.clip(self._omega_filt + alpha_q * dt_step, -4.0, 4.0)
+        w_new = self._omega_filt + alpha_q * dt_step
+        self._omega_filt[0] = max(-4.0, min(4.0, float(w_new[0])))
+        self._omega_filt[1] = max(-4.0, min(4.0, float(w_new[1])))
+        self._omega_filt[2] = max(-4.0, min(4.0, float(w_new[2])))
 
         dq = _quat_from_rotvec(self._omega_filt * dt_step)
-        mujoco.mju_mulQuat(self._q_tmp, dq, self._q_filt)
-        norm = float(np.linalg.norm(self._q_tmp))
-        self._q_filt = self._q_tmp / max(norm, 1e-12)
-        if self._q_filt[0] < 0.0:
-            self._q_filt = -self._q_filt
+        mujoco.mju_mulQuat(self._q_tmp, dq, qf)
+        qt = self._q_tmp
+        norm = math.sqrt(float(qt[0] * qt[0] + qt[1] * qt[1] + qt[2] * qt[2] + qt[3] * qt[3]))
+        inv = 1.0 / max(norm, 1e-12)
+        if qt[0] < 0.0:
+            inv = -inv
+        self._q_filt = qt * inv
 
         return self._q_filt.copy(), self._omega_filt.copy()
 
@@ -325,7 +383,15 @@ class HumanPenImpedanceController:
             t_sec=t_sec,
             is_paused=is_paused,
         )
-        alpha_ff = np.clip((omega_des - self.prev_omega_des) / dt, -40.0, 40.0)
+        inv_dt = 1.0 / dt
+        alpha_ff = np.array(
+            [
+                max(-40.0, min(40.0, float(omega_des[0] - self.prev_omega_des[0]) * inv_dt)),
+                max(-40.0, min(40.0, float(omega_des[1] - self.prev_omega_des[1]) * inv_dt)),
+                max(-40.0, min(40.0, float(omega_des[2] - self.prev_omega_des[2]) * inv_dt)),
+            ],
+            dtype=float,
+        )
         self.prev_omega_des = omega_des.copy()
 
         mujoco.mju_subQuat(self._e_local, quat_des, q_cur)
@@ -333,14 +399,15 @@ class HumanPenImpedanceController:
         alpha_des = alpha_ff + 2600.0 * e_rot + 102.0 * (omega_des - omega)
 
         # XY trajectory tracking impedance + feedforward
-        tgt = np.asarray(tip_target, dtype=float)
-        v_des = np.asarray(tip_vel_ff, dtype=float) if tip_vel_ff is not None else np.zeros(3, dtype=float)
-        a_ff = np.asarray(tip_acc_ff, dtype=float) if tip_acc_ff is not None else np.zeros(3, dtype=float)
+        tgt = tip_target
+        v_des = tip_vel_ff if tip_vel_ff is not None else np.zeros(3, dtype=float)
+        a_ff = tip_acc_ff if tip_acc_ff is not None else np.zeros(3, dtype=float)
 
         e_xy = tgt[:2] - x_nib[:2]
         ev_xy = v_des[:2] - v_nib[:2]
         if pen_down:
-            self.xy_int = np.clip(self.xy_int + e_xy * dt, -0.0025, 0.0025)
+            self.xy_int[0] = max(-0.0025, min(0.0025, float(self.xy_int[0] + e_xy[0] * dt)))
+            self.xy_int[1] = max(-0.0025, min(0.0025, float(self.xy_int[1] + e_xy[1] * dt)))
         else:
             self.xy_int *= 0.90
         a_xy_des = a_ff[:2] + 6400.0 * e_xy + 160.0 * ev_xy + 24000.0 * self.xy_int
@@ -351,10 +418,10 @@ class HumanPenImpedanceController:
             z_kiss = float(tgt[2]) + self.nib_radius
             near_paper = float(x_nib[2]) <= (self.paper_z + self.nib_radius + 0.00014)
             if touching or near_paper:
-                a_z_des = float(a_ff[2]) + 3200.0 * (z_kiss - float(x_nib[2])) + 115.0 * (v_des[2] - float(v_nib[2]))
+                a_z_des = float(a_ff[2]) + 3200.0 * (z_kiss - float(x_nib[2])) + 115.0 * (float(v_des[2]) - float(v_nib[2]))
                 self.contact_ramp = min(1.0, max(0.70, self.contact_ramp + dt / 0.008))
                 if touching:
-                    self.fn_int = float(np.clip(self.fn_int + 12.0 * dt * (float(target_force_n) - fn_meas), -0.35, 0.35))
+                    self.fn_int = max(-0.35, min(0.35, self.fn_int + 12.0 * dt * (float(target_force_n) - fn_meas)))
                     fn_trim = 0.25 * (float(target_force_n) - self.fn_filt) + self.fn_int
                 else:
                     fn_trim = self.fn_int
@@ -375,18 +442,18 @@ class HumanPenImpedanceController:
 
         # Map nib kinematics to COM linear force and rotational torque
         a_nib_des = np.array([a_xy_des[0], a_xy_des[1], a_z_des], dtype=float)
-        a_com_des = a_nib_des - np.cross(alpha_des, r_nib) - np.cross(omega, np.cross(omega, r_nib))
+        a_com_des = a_nib_des - _cross3(alpha_des, r_nib) - _cross3(omega, _cross3(omega, r_nib))
 
         I_world = R_iner @ self.inertia_local @ R_iner.T
         F_com = self.mass * (a_com_des - self.gravity)
-        tau_com = I_world @ alpha_des + np.cross(omega, I_world @ omega)
+        tau_com = I_world @ alpha_des + _cross3(omega, I_world @ omega)
 
         if pen_down and fn_cmd > 0.0:
             # Apply downward pressure & friction cancellation AT the nib so lever-arm torque cancels instantly
             F_nib_press = np.array([-self.fc_xy_filt[0], -self.fc_xy_filt[1], -fn_cmd], dtype=float)
             F_com += F_nib_press
             r_c = (cpos - x_com) if touching else r_nib
-            tau_com += np.cross(r_c, F_nib_press)
+            tau_com += _cross3(r_c, F_nib_press)
 
         data.xfrc_applied[self.pen_body_id, :3] = F_com
         data.xfrc_applied[self.pen_body_id, 3:] = tau_com

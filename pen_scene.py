@@ -1,5 +1,6 @@
 """Standalone arm-free MuJoCo scene for autonomous 6-DOF human-like pen handwriting."""
 
+import math
 import numpy as np
 import mujoco
 
@@ -34,13 +35,34 @@ def _camera_lookat_xyaxes(
 
 
 def _rot_x(theta: float) -> np.ndarray:
-    c, s = float(np.cos(theta)), float(np.sin(theta))
+    c, s = math.cos(theta), math.sin(theta)
     return np.array([[1.0, 0.0, 0.0], [0.0, c, -s], [0.0, s, c]], dtype=float)
 
 
 def _rot_z(theta: float) -> np.ndarray:
-    c, s = float(np.cos(theta)), float(np.sin(theta))
+    c, s = math.cos(theta), math.sin(theta)
     return np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]], dtype=float)
+
+
+_PEN_Z_AXIS = _normalize(np.array([0.24, -0.57, 0.785], dtype=float))
+_PEN_UP_REF = np.array([0.0, 0.35, 0.94], dtype=float)
+_PEN_Y_AXIS = _normalize(_PEN_UP_REF - float(np.dot(_PEN_UP_REF, _PEN_Z_AXIS)) * _PEN_Z_AXIS)
+_PEN_X_AXIS = _normalize(np.cross(_PEN_Y_AXIS, _PEN_Z_AXIS))
+_PEN_R0 = np.column_stack([_PEN_X_AXIS, _PEN_Y_AXIS, _PEN_Z_AXIS])
+_PEN_Q0 = np.zeros(4, dtype=float)
+mujoco.mju_mat2Quat(_PEN_Q0, np.ascontiguousarray(_PEN_R0.reshape(-1)))
+_PEN_Q0 = _normalize(_PEN_Q0)
+
+
+def _qmul(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> tuple[float, float, float, float]:
+    aw, ax, ay, az = a
+    bw, bx, by, bz = b
+    return (
+        aw * bw - ax * bx - ay * by - az * bz,
+        aw * bx + ax * bw + ay * bz - az * by,
+        aw * by - ax * bz + ay * bw + az * bx,
+        aw * bz + ax * by - ay * bx + az * bw,
+    )
 
 
 def pen_nominal_quat(
@@ -53,16 +75,16 @@ def pen_nominal_quat(
     At (0, 0, 0) this matches scene_builder.pen_writing_quat() exactly.
     Applies world-Z azimuth, local-X barrel pitch delta, and local-Z axial roll.
     """
-    z_axis = _normalize(np.array([0.24, -0.57, 0.785], dtype=float))
-    up_ref = np.array([0.0, 0.35, 0.94], dtype=float)
-    y_axis = _normalize(up_ref - float(np.dot(up_ref, z_axis)) * z_axis)
-    x_axis = _normalize(np.cross(y_axis, z_axis))
-    R0 = np.column_stack([x_axis, y_axis, z_axis])
-
-    R = _rot_z(azimuth_rad) @ R0 @ _rot_x(pitch_delta_rad) @ _rot_z(roll_rad)
-    quat = np.zeros(4, dtype=float)
-    mujoco.mju_mat2Quat(quat, np.ascontiguousarray(R.reshape(-1)))
-    return _normalize(quat)
+    ha = 0.5 * azimuth_rad
+    hp = 0.5 * pitch_delta_rad
+    hr = 0.5 * roll_rad
+    qz = (math.cos(ha), 0.0, 0.0, math.sin(ha))
+    q0 = (float(_PEN_Q0[0]), float(_PEN_Q0[1]), float(_PEN_Q0[2]), float(_PEN_Q0[3]))
+    qx = (math.cos(hp), math.sin(hp), 0.0, 0.0)
+    qr = (math.cos(hr), 0.0, 0.0, math.sin(hr))
+    qw, qxi, qyi, qzi = _qmul(_qmul(_qmul(qz, q0), qx), qr)
+    inv = 1.0 / max(math.sqrt(qw * qw + qxi * qxi + qyi * qyi + qzi * qzi), 1e-12)
+    return np.array([qw * inv, qxi * inv, qyi * inv, qzi * inv], dtype=float)
 
 
 def build_pen_only_xml(
