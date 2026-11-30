@@ -62,7 +62,7 @@ Generative video models (diffusion and autoregressive video generators) are ill-
 ### Synchronized 4-Camera Recording From a Single Rollout
 
 <p align="center">
-  <img src="assets/images/multicam_sync.gif" alt="Four synchronized MuJoCo cameras recording the same 500 Hz handwriting rollout simultaneously" width="880" />
+  <img src="assets/images/multicam_sync.gif" alt="Four synchronized MuJoCo cameras recording the same 500 Hz handwriting rollout simultaneously" width="960" />
 </p>
 
 ### Why Physics-Driven Rendering Beats Generative Video Models Here
