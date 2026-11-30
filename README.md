@@ -67,6 +67,14 @@ Generative video models (diffusion and autoregressive video generators) are ill-
   <img src="assets/images/multicam_sync.gif" alt="Four synchronized MuJoCo cameras recording the same 500 Hz handwriting rollout simultaneously" width="960" />
 </p>
 
+### Interactive Live 3D Free-Camera Orbit (`--live-3d`)
+
+Because the entire writing session runs live inside MuJoCo, you can freely orbit, pan, and zoom right onto the pen nib in real time while the pen continues writing—something impossible in pre-baked or generative videos. ([Watch full 30 FPS recording](assets/videos/live_3d_camera_orbit.mp4))
+
+<p align="center">
+  <img src="assets/images/live_3d_orbit.gif" alt="Interactive live 3D camera orbit and macro zoom while the MuJoCo pen writes in real time" width="840" />
+</p>
+
 ### Why Physics-Driven Rendering Beats Generative Video Models Here
 
 | Dimension | Generative Video Models | `myo-handwriting` (LLM + 500 Hz MuJoCo) |
@@ -93,6 +101,7 @@ Generative video models (diffusion and autoregressive video generators) are ill-
 
 ### Simulation Demo Videos
 
+- [Live 3D Interactive Camera Orbit & Macro Zoom (MP4)](assets/videos/live_3d_camera_orbit.mp4) — Real-time `--live-3d` session moving and zooming the MuJoCo camera freely while the pen writes.
 - [Cubic Equation Solution & Graph (MP4)](assets/videos/cubic_equation_graph.mp4) — Full-speed arm-free 6-DOF pen solving `(x − 3)(x − 2)(x − 1) = 0` and plotting its curve.
 - [Word Problem Step-by-Step Solve (MP4)](assets/videos/word_problem_solve.mp4) — Arm-free 6-DOF pen solving a rate problem with closed-loop nib pacing.
 - [Adaptive Pen Writing Demo (MP4)](assets/videos/adaptive_pen_demo.mp4) — Contact-force gated ink deposition on ruled stationery.
